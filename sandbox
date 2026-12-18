@@ -50,7 +50,13 @@ require(l.prctl(39,0,0,0,0)==1 and l.prctl(21,0,0,0,0)==2)
 hdr=(C.c_uint32*2)(0x20080522,0)
 caps=(C.c_uint32*6)()
 require(l.capget(hdr,caps)==0 and not any(caps))
-require(all(os.statvfs(path).f_flag & os.ST_RDONLY for path in ('/', '/usr/bin', '/etc/passwd')))
+require(all(os.statvfs(path).f_flag & os.ST_RDONLY for path in ('/', '/usr/bin', '/etc/passwd', '/dev')))
+devices={'null':3,'zero':5,'full':7,'random':8,'urandom':9}
+links={'fd','stdin','stdout','stderr'} if gui else set()
+require(set(os.listdir('/dev'))==set(devices)|links|{'shm'})
+for name,minor in devices.items():
+    node=os.lstat('/dev/'+name)
+    require(stat.S_ISCHR(node.st_mode) and node.st_rdev==os.makedev(1,minor))
 require(not os.path.exists('/sys') and bool(gui)==os.path.exists('/proc'))
 require(all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (1,2)))
 require(os.fstat(0).st_rdev==os.stat('/dev/null').st_rdev and stat.S_ISCHR(os.fstat(0).st_mode))
@@ -294,8 +300,17 @@ def construct(command, files, gui, bundle, exec_file, fds):
         a.remove('--disable-userns')
         a.remove('--assert-userns-disabled')
         a.extend(['--proc','/proc','--remount-ro','/proc'])
-    a.extend(['--dev','/dev',
-              '--size',str(16*MB),'--tmpfs','/dev/shm',
+    # No controlling terminal, PTY allocation or writable device directory.
+    # Only GUI mode has procfs, which the descriptor links depend on.
+    a.extend(['--dir','/dev'])
+    for name in ('null','zero','full','random','urandom'):
+        path='/dev/'+name
+        a.extend(['--dev-bind',path,path])
+    if gui:
+        a.extend(['--symlink','/proc/self/fd','/dev/fd'])
+        for fd,name in enumerate(('stdin','stdout','stderr')):
+            a.extend(['--symlink','/proc/self/fd/'+str(fd),'/dev/'+name])
+    a.extend(['--size',str(16*MB),'--tmpfs','/dev/shm',
               '--size',str(64*MB),'--tmpfs','/tmp',
               '--size',str(64*MB),'--tmpfs','/home',
               '--perms','0700','--dir','/home/box',
@@ -493,6 +508,8 @@ except OSError as e:
 else:
     raise SystemExit('FAILED: unexpected datagram pair')
 test(os.statvfs('/').f_flag & os.ST_RDONLY,'read-only root')
+test(os.statvfs('/dev').f_flag & os.ST_RDONLY and
+     set(os.listdir('/dev'))=={'null','zero','full','random','urandom','shm'},'minimal devices')
 import threading
 out=[]
 t=threading.Thread(target=lambda:out.append(1))

@@ -35,6 +35,19 @@ class SandboxTests(unittest.TestCase):
                         preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
         self.assertEqual(result.returncode, 42, result.stderr)
 
+    def test_device_directory_and_shared_memory(self):
+        result = launch('sh', '-ec', '''
+            test ! -w /dev
+            test ! -e /dev/tty
+            test ! -e /dev/ptmx
+            test ! -e /dev/pts
+            head -c 4 /dev/urandom > /dev/shm/data
+            cat /dev/shm/data > /dev/null
+            head -c 4 /dev/zero
+        ''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, bytes(4))
+
     def test_deadline_with_full_output_pipe_and_blocked_alarm(self):
         def block_alarm():
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
