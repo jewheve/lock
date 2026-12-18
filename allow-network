@@ -362,6 +362,7 @@ def probe(cfg):
     # nft --check validates even the dynamic expressions in one uncommitted
     # transaction. An existing depth-2 cgroup is used only for name resolution.
     preflight()
+    check_signer((CFG/'owner.pub').read_text(),RUN)
     for cg in Path('/sys/fs/cgroup/system.slice').glob('*.service'):
         if cg.is_dir() and re.fullmatch(r'[a-zA-Z0-9_.-]+',cg.name):
             break
@@ -414,6 +415,7 @@ def arm(cfg,trial,boot=False):
     print('Guard active. '+('Trial rollback scheduled for 180 s.' if trial else 'Runtime only, until --unlock or reboot.'))
 
 def keyline(pub):
+    require(len(pub.strip().splitlines())==1,'expected exactly one owner public key')
     k=pub.strip().split()
     require(len(k)>=2 and k[0] in ('ssh-ed25519','sk-ssh-ed25519@openssh.com',
                                   'sk-ecdsa-sha2-nistp256@openssh.com'),'use an Ed25519 or FIDO public key')
@@ -422,6 +424,19 @@ def keyline(pub):
     if k[0].startswith('sk-'):
         opts+=',touch-required,verify-required'
     return 'owner '+opts+' '+k[0]+' '+k[1]+'\n'
+
+def check_signer(public,base):
+    # Test the installed OpenSSH parser before an interactive lockout.
+    # Older builds may reject the required FIDO presence/verification options.
+    with tempfile.TemporaryDirectory(dir=base) as d:
+        signers=Path(d)/'signers'
+        signers.write_text(keyline(public))
+        try:
+            principal=call([KEYGEN,'-Y','match-principals','-I','owner',
+                            '-f',str(signers),'-n',DOMAIN])
+        except sp.CalledProcessError as exc:
+            raise ValueError('OpenSSH rejected owner.pub or its required signer options') from exc
+        require(principal.strip()==b'owner','unexpected signer principal')
 
 def verify(message,signature,public,base):
     with tempfile.TemporaryDirectory(dir=base) as d:
@@ -701,7 +716,7 @@ def main():
     keyline((CFG/'owner.pub').read_text())
     if a.probe:
         probe(cfg)
-        print('nft --check passed for base and temporary rules. No policy installed.')
+        print('OpenSSH signer parsing and nft --check passed. No policy installed.')
         return 0
     if a.trial or a.lock or a.boot:
         with locked():
