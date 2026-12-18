@@ -429,6 +429,8 @@ def timeout_signal(signum,frame):
     raise TimeoutError
 
 def run(command,files,secs,gui=False,bundle=None,exec_file=False):
+    # An ignored SIGCHLD can make waitpid lose the application's exit status.
+    signal.signal(signal.SIGCHLD,signal.SIG_DFL)
     argv,fds = build(command,files,gui,bundle,exec_file)
     try:
         p = subprocess.Popen(argv,env={'PATH':'/usr/bin:/usr/sbin','LANG':'C'},
@@ -439,11 +441,13 @@ def run(command,files,secs,gui=False,bundle=None,exec_file=False):
             os.close(fd)
     try:
         signal.signal(signal.SIGALRM,timeout_signal)
+        # The caller's signal mask survives exec. A selector deadline alone
+        # cannot interrupt a blocking write to a stalled output consumer.
+        signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGALRM})
         signal.alarm(secs)
         return supervise(p,time.monotonic()+secs)
     except (TimeoutError,subprocess.TimeoutExpired):
-        error('wall time limit reached')
-        return 124
+        pass
     finally:
         signal.alarm(0)
         if p.poll() is None:
@@ -451,6 +455,15 @@ def run(command,files,secs,gui=False,bundle=None,exec_file=False):
         p.wait()
         p.stdout.close()
         p.stderr.close()
+    # Reap first. Even the diagnostic pipe may be full after a timeout.
+    try:
+        signal.setitimer(signal.ITIMER_REAL,0.2)
+        os.write(2,b'sandbox: wall time limit reached\n')
+    except OSError:
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+    return 124
 
 PROBE = r"""
 import os,socket,ctypes,errno,resource

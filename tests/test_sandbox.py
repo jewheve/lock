@@ -1,6 +1,7 @@
 """Real unprivileged launches. Run on a Linux host with user namespaces."""
 from pathlib import Path
 import resource
+import signal
 import subprocess
 import unittest
 
@@ -28,3 +29,23 @@ class SandboxTests(unittest.TestCase):
                         preexec_fn=tighten)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), b'(64, 64)')
+
+    def test_inherited_sigchld_ignore_preserves_failure(self):
+        result = launch('sh', '-c', 'exit 42',
+                        preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
+        self.assertEqual(result.returncode, 42, result.stderr)
+
+    def test_deadline_with_full_output_pipe_and_blocked_alarm(self):
+        def block_alarm():
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+
+        # Keep the pipe open but don't drain it, including the diagnostic.
+        args = [SANDBOX, '--seconds', '1', 'python3', '-IS', '-c',
+                'import os; os.write(2, b"x" * (2**22))']
+        with subprocess.Popen(args, preexec_fn=block_alarm,
+                              stderr=subprocess.PIPE) as process:
+            try:
+                self.assertEqual(process.wait(timeout=5), 124)
+            finally:
+                if process.poll() is None:
+                    process.kill()
