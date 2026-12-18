@@ -1,0 +1,745 @@
+#!/usr/bin/python3 -IS
+"""allow-network 0.3. Lab code. No setuid/sudoers grants. Trust the host administrator."""
+from contextlib import contextmanager
+import argparse
+import base64
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import select
+import shutil
+import signal
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+BIN = '/usr/local/bin/allow-network'
+BOX = '/usr/local/bin/sandbox'
+CFG = Path('/etc/allow-network')
+RUN = Path('/run/allow-network')
+SLICE = Path('/sys/fs/cgroup/system.slice')
+TABLE = 'owner_egress'
+DOMAIN = 'allow-network-v2'
+ENV = {'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C','HOME':'/root'}
+NFT = '/usr/sbin/nft'
+SYSTEMD = '/usr/bin/systemd-run'
+KEYGEN = '/usr/bin/ssh-keygen'
+PRIV = tuple(map(ipaddress.ip_network,['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']))
+DENY = tuple(map(ipaddress.ip_network, """
+0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12
+192.0.0.0/24 192.0.2.0/24 192.31.196.0/24 192.52.193.0/24 192.88.99.0/24
+192.168.0.0/16 192.175.48.0/24 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24
+224.0.0.0/4 240.0.0.0/4
+""".split()))
+HELP="""Run --preview first. The separate, machine-wide guard must be active.
+  allow-network curl https://example.org
+  allow-network -l 10.0.0.20 --only --port 22 sandbox --file /path/key ssh ...
+  allow-network --root dnf makecache
+  allow-network --sign ~/.ssh/approval  (on the trusted signer)
+-l adds one private IPv4. --only removes public Internet. --port limits that
+LAN address only. TCP/UDP over IPv4, one uplink, static routing. No IPv6.
+The command and its children share a time-limited grant.
+--reap cleans registered grants for departed groups after an interruption.
+CAUTION: --trial and --lock block SSH, DHCP, loopback, forwarding and services.
+Use only on a disposable local VM with console access. Read README.md."""
+def require(ok,msg):
+    if not ok:
+        raise ValueError(msg)
+
+def pack(obj):
+    return json.dumps(obj,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('ascii')
+
+def b64(b):
+    return base64.b64encode(b).decode('ascii')
+
+def un64(s):
+    require(0<len(s)<=12288,'invalid frame length')
+    return base64.b64decode(s,validate=True)
+
+def rootfile(p,directory=False):
+    p=Path(p)
+    for q in [*reversed(p.parents),p]:
+        a=q.lstat()
+        require(a.st_uid==0 and not a.st_mode & 0o022 and
+                (stat.S_ISDIR(a.st_mode) if q!=p or directory else stat.S_ISREG(a.st_mode)),
+                'insecure path: '+str(q))
+
+def read_config():
+    rootfile(CFG/'host.json')
+    rootfile(CFG/'owner.pub')
+    cfg=json.loads((CFG/'host.json').read_text())
+    cfg=validate(cfg)
+    account=pwd.getpwnam(cfg['owner'])
+    require(account.pw_uid>0 and account.pw_gid>0,'choose a non-root owner')
+    return cfg,account
+
+def validate(cfg):
+    require(type(cfg) is dict and set(cfg)=={'owner','interface','gateway','local','dns'},'invalid configuration fields')
+    require(re.fullmatch('[a-z_][a-z0-9_-]{0,30}',cfg['owner']),'invalid owner')
+    require(re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}',cfg['interface'])
+            and cfg['interface']!='lo','invalid interface')
+    require(isinstance(cfg['local'],list) and 1<=len(cfg['local'])<=100,'list the LAN prefixes')
+    require(all(type(x) is str for x in [*cfg['local'],cfg['gateway'],cfg['dns']]),'use textual IP addresses')
+    nets=[ipaddress.IPv4Network(x) for x in cfg['local']]
+    require(all(n.prefixlen>0 for n in nets),'default route is not a LAN')
+    gw=ipaddress.IPv4Address(cfg['gateway'])
+    dns=ipaddress.IPv4Address(cfg['dns'])
+    require(any(gw in n for n in nets) and any(gw in n for n in PRIV),
+            'gateway must be private and in a listed LAN')
+    require(not any(dns in n for n in (*DENY,*nets)),'use an explicit public IPv4 resolver')
+    return dict(cfg,local=[str(n) for n in nets],dns=str(dns),gateway=str(gw))
+
+def baseline(cfg,token=None):
+    bad=ipaddress.collapse_addresses([*DENY,*map(ipaddress.IPv4Network,cfg['local'])])
+    excluded=', '.join(map(str,bad))
+    # Only the tickets chain ever receives temporary rules. No blanket established
+    # exception on output. Never flush or modify another administrator's table.
+    marker=''
+    if token is not None:
+        require(re.fullmatch('[0-9a-f]{32}',token),'bad generation')
+        marker=f'add chain inet {TABLE} own{token}\n'
+    return f"""create table inet {TABLE}
+{marker}add set inet {TABLE} blocked4 {{ type ipv4_addr; flags interval; }}
+add element inet {TABLE} blocked4 {{ {excluded} }}
+add chain inet {TABLE} wan4
+add rule inet {TABLE} wan4 ip daddr @blocked4 drop
+add rule inet {TABLE} wan4 rt ip nexthop {cfg['gateway']} accept
+add chain inet {TABLE} tickets
+add chain inet {TABLE} outgoing {{ type filter hook output priority 250; policy drop; }}
+add rule inet {TABLE} outgoing meta nfproto ipv4 oifname "{cfg['interface']}" fib daddr type unicast meta l4proto {{ tcp, udp }} ct direction original ct state {{ new, established }} jump tickets
+add chain inet {TABLE} incoming {{ type filter hook input priority 250; policy drop; }}
+add rule inet {TABLE} incoming meta nfproto ipv4 iifname "{cfg['interface']}" meta l4proto {{ tcp, udp }} ct direction reply ct state established accept
+add chain inet {TABLE} transit {{ type filter hook forward priority 250; policy drop; }}
+"""
+
+def local_ip(spec,cfg):
+    if spec is None:
+        return None
+    ip=ipaddress.IPv4Address(spec)
+    nets=[ipaddress.IPv4Network(n) for n in cfg['local']]
+    require(any(ip in n for n in PRIV) and any(ip in n for n in nets)
+            and not any(ip in (n.network_address,n.broadcast_address) for n in nets if n.prefixlen<31),
+            'use a single private unicast address in a configured LAN')
+    return str(ip)
+
+def permit(tag,ip,only,port,seconds=600):
+    require(re.fullmatch(r'an[0-9a-f]{24}',tag),'invalid unit')
+    require(type(seconds) is int and 10<=seconds<=7200,'bad lifetime')
+    require(not only or ip,'--only requires -l')
+    require(port is None or (ip and type(port) is int and 1<=port<=65535),'--port requires -l and a valid port')
+    start=(f'add rule inet {TABLE} tickets socket cgroupv2 level 2 '
+           f'"system.slice/{tag}.service" meta l4proto @{tag} ')
+    end=f' comment "{tag}"\n'
+    # Two fixed protocol elements expire in the kernel even if the client
+    # dies. No packet path can refresh them. Both rules require this set.
+    lines=(f'add set inet {TABLE} {tag} {{ type inet_proto; flags timeout; }}\n'
+           f'add element inet {TABLE} {tag} {{ tcp timeout {seconds}s, udp timeout {seconds}s }}\n')
+    if ip:
+        ip=str(ipaddress.IPv4Address(ip))
+        require(any(ipaddress.IPv4Address(ip) in block for block in PRIV),'LAN IPv4 only')
+        suffix=f' th dport {port}' if port else ''
+        lines+=start+f'ip daddr {ip}'+suffix+' accept'+end
+    if not only:
+        lines+=start+'jump wan4'+end
+    return lines
+
+def call(cmd,**kw):
+    return sp.run(cmd,env=ENV,cwd='/',capture_output=True,timeout=15,check=True,**kw).stdout
+
+def nft(script,probe=False):
+    call([NFT,*(['-c'] if probe else []),'-f','-'],input=script.encode('ascii'))
+
+def table():
+    return json.loads(call([NFT,'-n','-j','-a','list','table','inet',TABLE]))['nftables']
+
+@contextmanager
+def locked():
+    with open(RUN/'state.lock','a') as lock:
+        fcntl.flock(lock.fileno(),fcntl.LOCK_EX)
+        yield
+
+def save(state):
+    tmp=RUN/'guard.tmp'
+    tmp.write_bytes(pack(state))
+    os.replace(tmp,RUN/'guard')
+
+def load():
+    rootfile(RUN/'guard')
+    state=json.loads((RUN/'guard').read_bytes())
+    require(state['version']==3 and re.fullmatch('[0-9a-f]{32}',state['token']),
+            'unexpected state version or token')
+    return state
+
+def owned(state,rows):
+    # The marker and the kernel handle must survive both listing and
+    # removal. A stale rollback must never delete another table by name.
+    matches=[x['table'] for x in rows if 'table' in x]
+    require(len(matches)==1 and matches[0].get('name')==TABLE and
+            matches[0].get('family')=='inet','unexpected table')
+    handle=matches[0]['handle']
+    require(type(handle) is int and handle>0 and
+            state['handle'] in (None,handle) and
+            any(x.get('chain',{}).get('name')=='own'+state['token'] for x in rows),
+            'table identity mismatch, refusing to modify it')
+    return handle
+
+def digest(value):
+    return hashlib.sha256(pack(value)).hexdigest()
+
+def split_rows(rows):
+    fixed=[]
+    groups={}
+    for item in rows:
+        if 'metainfo' in item:
+            continue
+        if item.get('rule',{}).get('chain')=='tickets':
+            tag=item['rule'].get('comment','')
+            require(re.fullmatch('an[0-9a-f]{24}',tag),'unrecognized ticket rule')
+            groups.setdefault(tag,[]).append(item)
+        elif re.fullmatch('an[0-9a-f]{24}',item.get('set',{}).get('name','')):
+            groups.setdefault(item['set']['name'],[]).append(item)
+        else:
+            fixed.append(item)
+    return digest(fixed),groups
+
+def fingerprint(rows):
+    return split_rows(rows)[0]
+
+def stable(item):
+    # Only the decreasing kernel countdown is volatile.
+    if isinstance(item,list):
+        return [stable(x) for x in item]
+    if isinstance(item,dict):
+        return {k:stable(v) for k,v in item.items() if k!='expires'}
+    return item
+
+def describe(group,count,seconds):
+    rules=[x['rule'] for x in group if 'rule' in x]
+    sets=[x['set'] for x in group if 'set' in x]
+    require(len(rules)==count and len(sets)==1 and
+            sets[0]['type']=='inet_proto' and 'timeout' in sets[0]['flags'] and
+            len(sets[0].get('elem',[]))==2,'missing rules or missing/expired lease')
+    proto={str(e['elem']['val']) for e in sets[0]['elem']}
+    require(proto in ({'6','17'},{'tcp','udp'}),'unexpected leased protocols')
+    for element in sets[0]['elem']:
+        t=element['elem']
+        require(t.get('timeout')==seconds and 0<t.get('expires',0)<=seconds,
+                'lease has wrong duration or is expired')
+    handles=[x['handle'] for x in rules]
+    require(all(type(h) is int and h>0 for h in handles) and len(set(handles))==count,
+            'invalid ticket handles')
+    return dict(digest=digest(stable(group)),handles=handles,seconds=seconds)
+
+def inspect(state,rows,adding=None):
+    owned(state,rows)
+    fixed,groups=split_rows(rows)
+    expected=state['grants']
+    require(fixed==state['digest'] and set(groups)==set(expected)|({adding} if adding else set()),
+            'guard or temporary grants changed')
+    for tag,entry in expected.items():
+        require(describe(groups[tag],len(entry['handles']),entry['seconds'])==entry,'modified ticket')
+    return groups
+
+def live(cfg,token=None):
+    # The caller holds state.lock. Do not keep it during signing or command execution.
+    state=load()
+    require(state['config']==cfg and (token is None or token==state['token']),
+            'configuration or guard generation changed')
+    inspect(state,table())
+    return state
+
+def delete_owned(state):
+    handle=owned(state,table())
+    nft(f'delete table inet handle {handle}\n')
+    (RUN/'guard').unlink(missing_ok=True)
+
+def disarm(expire=None):
+    if expire is not None and not (RUN/'guard').exists():
+        return
+    state=load()
+    if expire is not None:
+        if not state['trial'] or expire!=state['token']:
+            return
+    else:
+        require(not state['grants'],'stop active grants first')
+    delete_owned(state)
+    print('Removed the verified guard table')
+
+def revoke(tag,token,verify=True):
+    # The service may already be gone. nft can render a deleted cgroup
+    # numerically. Delete by registered handle, not by the rendered path.
+    state=load()
+    require(state['token']==token,'different guard generation during cleanup')
+    rows=table()
+    owned(state,rows)
+    fixed,groups=split_rows(rows)
+    require(fixed==state['digest'],'base table changed during cleanup')
+    group=groups[tag]
+    handles=[x['rule']['handle'] for x in group if 'rule' in x]
+    require(handles==state['grants'][tag]['handles'],'unexpected grant handles')
+    nft(''.join(f'delete rule inet {TABLE} tickets handle {int(h)}\n' for h in handles)
+        +f'delete set inet {TABLE} {tag}\n')
+    del state['grants'][tag]
+    save(state)
+    if verify:
+        inspect(state,table())
+
+def reap():
+    # Explicit maintenance after a client crash. Never touch a live group
+    # or an unregistered rule. A failed lookup must not mean 'absent'.
+    state=load()
+    owned(state,table())
+    system=SLICE
+    system.stat()
+    for tag in list(state['grants']):
+        require(re.fullmatch('an[0-9a-f]{24}',tag),'invalid service tag')
+        try:
+            (system/(tag+'.service')).stat()
+        except FileNotFoundError:
+            revoke(tag,state['token'],verify=False)
+            for suffix in ('','.resolv'):
+                (RUN/(tag+suffix)).unlink(missing_ok=True)
+    inspect(load(),table())
+
+def remaining(state,seconds):
+    if state['trial']:
+        require(time.monotonic()+seconds+20<state['until'],
+                'insufficient trial time. Try a new trial and --ttl 20')
+
+def install(cfg,token,tag,ticket,seconds):
+    state=live(cfg,token)
+    remaining(state,seconds)
+    require(tag not in state['grants'],'duplicate tag')
+    nft(ticket)
+    # No gate exists yet. Any read-back error prevents application exec.
+    try:
+        groups=inspect(state,table(),adding=tag)
+        entry=describe(groups[tag],ticket.count('add rule'),seconds)
+        state['grants'][tag]=entry
+        save(state)
+        live(cfg,token)
+    except BaseException:
+        # A failed read-back must not broaden permissions. If we cannot
+        # identify what was committed, leave the timed, gated rule inert.
+        if tag in state['grants']:
+            revoke(tag,token)
+        else:
+            rollback_pending(state,tag)
+        raise
+
+def rollback_pending(state,tag):
+    rows=table()
+    owned(state,rows)
+    fixed,groups=split_rows(rows)
+    require(fixed==state['digest'] and tag not in state['grants'],'unknown pending state')
+    group=groups.get(tag,[])
+    script=''.join(f'delete rule inet {TABLE} tickets handle {int(x["rule"]["handle"])}\n'
+                   for x in group if 'rule' in x)
+    if any('set' in x for x in group):
+        script+=f'delete set inet {TABLE} {tag}\n'
+    if script:
+        nft(script)
+    inspect(state,table())
+
+def preflight():
+    require(Path('/run/systemd/system').is_dir() and
+            Path('/sys/fs/cgroup/cgroup.controllers').is_file(),'requires systemd + unified cgroup v2')
+    require(Path('/proc/1/ns/net').stat().st_ino==Path('/proc/self/ns/net').stat().st_ino,
+            'wrong network namespace')
+    require(int(call([SYSTEMD,'--version']).split()[1])>=255,'requires systemd >=255')
+    rootfile(BIN)
+    require(Path(NFT).is_file(),'nft required')
+
+def probe(cfg):
+    # nft --check validates even the dynamic expressions in one uncommitted
+    # transaction. An existing depth-2 cgroup is used only for name resolution.
+    preflight()
+    for cg in Path('/sys/fs/cgroup/system.slice').glob('*.service'):
+        if cg.is_dir() and re.fullmatch(r'[a-zA-Z0-9_.-]+',cg.name):
+            break
+    else:
+        raise ValueError('no system.slice child cgroup to check against')
+    fake='an'+'0'*24
+    rules=permit(fake,'10.0.0.20',False,22)
+    rules=rules.replace('system.slice/'+fake+'.service','system.slice/'+cg.name)
+    nft(baseline(cfg,'0'*32)+rules,True)
+
+def arm(cfg,trial,boot=False):
+    preflight()
+    require(not (RUN/'guard').exists(),'guard state already exists, inspect before proceeding')
+    token=secrets.token_hex(16)
+    script=baseline(cfg,token)
+    if boot:
+        nft(script,True)
+    else:
+        probe(cfg)
+    if boot:
+        require(os.getppid()==1 and os.environ.get('INVOCATION_ID') and
+                (CFG/'boot-opt-in').is_file(),'only for the explicitly enabled boot service')
+        rootfile(CFG/'boot-opt-in')
+    elif sys.stdin.isatty() and re.fullmatch('/dev/tty[1-9][0-9]*',os.ttyname(0)):
+        require(prompt('This disconnects IP including SSH. Type BLOCK-IP on local console: ')=='BLOCK-IP','cancelled')
+    else:
+        raise ValueError('requires a local Linux virtual console, not SSH or a terminal emulator')
+    if trial:
+        call([SYSTEMD,'--quiet','--unit=undo'+token,'--on-active=180s',
+              '--timer-property=AccuracySec=1s',BIN,'--expire',token])
+    # Write the rollback token before activation. Never activate over an existing table.
+    state={'version':3,'config':cfg,'token':token,'trial':trial,'digest':None,'handle':None,'grants':{},
+           'until':time.monotonic()+175 if trial else None}
+    save(state)
+    try:
+        nft(script)
+    except sp.CalledProcessError:
+        # Atomic transaction rejected. Never remove a pre-existing table.
+        (RUN/'guard').unlink(missing_ok=True)
+        raise
+    try:
+        rows=table()
+        state['handle']=owned(state,rows)
+        state['digest']=fingerprint(rows)
+        save(state)
+        live(cfg,token)
+    except BaseException:
+        delete_owned(state)
+        raise
+    print('Guard active. '+('Trial rollback scheduled for 180 s.' if trial else 'Runtime only, until --unlock or reboot.'))
+
+def keyline(pub):
+    k=pub.strip().split()
+    require(len(k)>=2 and k[0] in ('ssh-ed25519','sk-ssh-ed25519@openssh.com',
+                                  'sk-ecdsa-sha2-nistp256@openssh.com'),'use an Ed25519 or FIDO public key')
+    un64(k[1])
+    opts='namespaces="'+DOMAIN+'"'
+    if k[0].startswith('sk-'):
+        opts+=',touch-required,verify-required'
+    return 'owner '+opts+' '+k[0]+' '+k[1]+'\n'
+
+def verify(message,signature,public,base):
+    with tempfile.TemporaryDirectory(dir=base) as d:
+        signers=Path(d)/'signers'
+        sig=Path(d)/'sig'
+        signers.write_text(keyline(public))
+        sig.write_bytes(signature)
+        call([KEYGEN,'-Y','verify','-I','owner','-f',str(signers),'-n',DOMAIN,'-s',str(sig)],
+             input=message)
+
+def challenge(message,now=None):
+    require(0<len(message)<=2800,'request too large, empty, or invalid')
+    doc=json.loads(message)
+    fields=set('domain nonce issued host argv root owner uid network lan lan_port internet seconds display guard generation trial executable_sha256'.split())
+    require(type(doc) is dict and set(doc)==fields and pack(doc)==message and doc['domain']==DOMAIN,
+            'unexpected or ambiguous challenge')
+    require(type(doc['issued']) is int and abs((time.time() if now is None else now)-doc['issued'])<=150,
+            'stale request or clock mismatch')
+    for key in ('nonce','guard','executable_sha256'):
+        require(re.fullmatch('[a-f0-9]{64}',doc[key]),'invalid '+key)
+    require(re.fullmatch('[a-f0-9]{32}',doc['generation']),'invalid generation')
+    require(re.fullmatch('[A-Za-z0-9_.-]{1,253}',doc['host']),'invalid host')
+    require(re.fullmatch('wayland-[0-9]{1,3}',doc['display']),'invalid display')
+    require(all(type(doc[k]) is bool for k in ('internet','root','trial')),'invalid flags')
+    require(type(doc['uid']) is int and doc['uid']>=0 and (doc['uid']==0)==doc['root'],'bad UID')
+    cfg=validate(doc['network'])
+    require(cfg==doc['network'] and doc['owner']==cfg['owner'],'owner/config mismatch')
+    ip=local_ip(doc['lan'],cfg)
+    require(ip==doc['lan'],'non-canonical address')
+    permit('an'+'0'*24,ip,not doc['internet'],doc['lan_port'],doc['seconds'])
+    args=doc['argv']
+    require(type(args) is list and args and all(type(x) is str and '\0' not in x for x in args),
+            'invalid argument vector')
+    require(args[0]==BOX or re.fullmatch('/usr/(?:s?bin)/[a-zA-Z0-9_+.-]+',args[0]),'bad program path')
+    if doc['root']:
+        require(args[0] in ('/usr/bin/dnf','/usr/bin/dnf5','/usr/bin/apt','/usr/bin/apt-get'),
+                'invalid root request')
+    return doc
+
+def interactive():
+    # Never accept signature approval through a pipeline. This is a UX
+    # safeguard. The real authority is the separate signer's private key.
+    require(os.isatty(0) and os.isatty(2) and os.fstat(0).st_rdev==os.fstat(2).st_rdev
+            and os.tcgetpgrp(0)==os.getpgrp(),'foreground terminal required for approval')
+
+def prompt(question,seconds=150):
+    interactive()
+    print(question,file=sys.stderr,end='',flush=True)
+    require(seconds>0 and select.select([0],[],[],seconds)[0],'approval expired')
+    reply=sys.stdin.readline(4096)
+    require(reply.endswith('\n'),'incomplete reply')
+    return reply.rstrip('\n')
+
+def show(message):
+    doc=challenge(message)
+    print(json.dumps(doc,indent=2,ensure_ascii=True),file=sys.stderr)
+    if doc['root']:
+        print('WARNING: grants full root execution to this package manager.',file=sys.stderr)
+    if doc['internet'] and doc['lan']:
+        print('WARNING: public Internet AND the private address are allowed.',file=sys.stderr)
+
+def sign(path):
+    request=un64(prompt('Paste the challenge: ').strip())
+    show(request)
+    require(prompt('Check host, user, command and endpoints. Type SIGN: ')=='SIGN','cancelled')
+    challenge(request)
+    signed=sp.run([KEYGEN,'-Y','sign','-f',os.path.abspath(path),'-n',DOMAIN],
+                  input=request,stdout=sp.PIPE,check=True,timeout=90)
+    challenge(request)
+    print(b64(signed.stdout))
+
+def approve(details):
+    interactive()
+    request=pack(dict(details,domain=DOMAIN,host=os.uname().nodename,
+                      nonce=secrets.token_hex(32),issued=int(time.time())))
+    deadline=time.monotonic()+150
+    show(request)
+    pub=(CFG/'owner.pub').read_text()
+    handle=CFG/'owner.sk'
+    if handle.exists():
+        rootfile(handle)
+        require(pub.split()[0].startswith('sk-') and handle.stat().st_mode & 0o077==0,
+                'local approval requires an enrolled FIDO key and private permissions')
+        require(prompt('Check the request. Type TOUCH to use your security key: ')=='TOUCH','cancelled')
+        response=sp.run([KEYGEN,'-Y','sign','-f',str(handle),'-n',DOMAIN],
+                      input=request,stdout=sp.PIPE,env=ENV,timeout=90,check=True).stdout
+    else:
+        print('Approve on the separate trusted signer within 150 s:\n'+b64(request),
+              file=sys.stderr,flush=True)
+        response=un64(prompt('Signed response: ',deadline-time.monotonic()).strip())
+    verify(request,response,pub,RUN)
+    require(pub==(CFG/'owner.pub').read_text() and time.monotonic()<=deadline,
+            'approval expired or owner key changed')
+    challenge(request)
+
+def executable_hash(path):
+    resolved=Path(path).resolve(strict=True)
+    rootfile(resolved)
+    h=hashlib.sha256()
+    with resolved.open('rb') as f:
+        for block in iter(lambda:f.read(1024*1024),b''):
+            h.update(block)
+    return h.hexdigest()
+
+# The target does not start until the parent has atomically installed, checked
+# and acknowledged its own cgroup rules. Arguments travel as a single base64
+# payload. The fixed runner checks the unit, user and gate before execve.
+WAIT=r"""
+import base64,hashlib,json,os,sys,time
+data=json.loads(base64.b64decode(sys.argv[1],validate=True))
+tag=data['tag']
+cg='0::/system.slice/'+tag+'.service'
+if os.getuid()!=data['uid'] or cg not in open('/proc/self/cgroup').read().splitlines():
+    sys.exit('wrong execution identity or cgroup')
+for _ in range(300):
+    if os.path.isfile('/run/allow-network/'+tag):
+        break
+    time.sleep(.05)
+else:
+    sys.exit('network approval not installed in time')
+args=data['argv']
+h=hashlib.sha256()
+with open(args[0],'rb') as f:
+    for block in iter(lambda:f.read(1024*1024),b''):
+        h.update(block)
+if h.hexdigest()!=data['executable_sha256']:
+    sys.exit('approved launcher or executable changed')
+os.chdir(data['home'])
+env={'HOME':data['home'],'PATH':'/usr/local/bin:/usr/bin:/usr/sbin','LANG':'C.UTF-8',
+     'USER':data['user'],'LOGNAME':data['user']}
+if data['uid']!=0:
+    env.update(XDG_RUNTIME_DIR='/run/user/'+str(data['uid']),WAYLAND_DISPLAY=data['display'],
+               XDG_SESSION_TYPE='wayland')
+os.execve(args[0],args,env)
+"""
+def launch(cfg,account,args,ip,only,port,seconds,root,display,token,sha256):
+    with locked():
+        remaining(live(cfg,token),seconds)
+    require(executable_hash(args[0])==sha256,'executable changed while awaiting approval')
+    user=pwd.getpwuid(0) if root else account
+    tag='an'+secrets.token_hex(12)
+    gate=RUN/tag
+    cg=SLICE/(tag+'.service')
+    ticket=permit(tag,ip,only,port,seconds)
+    dns=RUN/(tag+'.resolv')
+    dns.write_text('nameserver '+cfg['dns']+'\noptions timeout:2 attempts:2\n')
+    dns.chmod(0o644)
+    data=pack(dict(argv=args,uid=user.pw_uid,user=user.pw_name,home=user.pw_dir,tag=tag,display=display,executable_sha256=sha256))
+    runner=[SYSTEMD,'--unit='+tag+'.service','--slice=system.slice','--quiet','--pipe',
+            '--collect','--wait','--service-type=exec','--expand-environment=no',
+            '--uid='+str(user.pw_uid),'--gid='+str(user.pw_gid),
+            '-p','RuntimeMaxSec='+str(seconds)+'s','-p','TimeoutStopSec=3s',
+            '-p','KillMode=control-group','-p','Delegate=no',
+            '-p','BindReadOnlyPaths='+str(dns)+':/etc/resolv.conf']
+    if not root:
+        runner+=['-p','NoNewPrivileges=yes','-p','CapabilityBoundingSet=',
+                 '-p','UMask=0077','-p','LimitCORE=0']
+    if args[0]==BOX:
+        runner+=['-p','TasksMax=256','-p','MemoryMax=2G','-p','MemorySwapMax=0']
+    runner+=['--','/usr/bin/python3','-IS','-c',WAIT,b64(data)]
+    p=None
+    active=False
+    try:
+        p=sp.Popen(runner,cwd='/',env=ENV)
+        for _ in range(160):
+            if p.poll() is not None:
+                raise ValueError('systemd stopped before grant')
+            if cg.is_dir():
+                break
+            time.sleep(.05)
+        require(cg.is_dir(),'cgroup creation timeout')
+        with locked():
+            require(cg.is_dir() and p.poll() is None,'job ended during approval')
+            install(cfg,token,tag,ticket,seconds)
+            active=True
+            require(cg.is_dir() and p.poll() is None,'job ended before gate opened')
+            gate.touch(exist_ok=False)
+        return p.wait(timeout=seconds+30)
+    finally:
+        gate.unlink(missing_ok=True)
+        try:
+            if active:
+                with locked():
+                    revoke(tag,token)
+        finally:
+            try:
+                if p is not None and p.poll() is None:
+                    call(['/usr/bin/systemctl','stop',tag+'.service'])
+                    p.wait(timeout=10)
+            finally:
+                dns.unlink(missing_ok=True)
+
+def resolve(argv,boxed,root):
+    require(argv,'specify a program')
+    if boxed:
+        argv=['sandbox',*argv]
+    if root:
+        require(argv[0] in ('dnf','dnf5','apt','apt-get'),'--root only supports trusted package managers')
+        exe='/usr/bin/'+argv[0]
+        require(os.path.isfile(exe),'package manager missing')
+        rootfile(Path(exe).resolve())
+    elif argv[0]=='sandbox':
+        exe=BOX
+        rootfile(exe)
+    else:
+        require('/' not in argv[0] and not argv[0].startswith('-'),'use a system executable name')
+        exe=shutil.which(argv[0],path='/usr/bin:/usr/sbin')
+        require(exe,'unknown system program')
+    return [exe,*argv[1:]]
+
+class Once(argparse.Action):
+    def __call__(self,parser,namespace,values,option_string=None):
+        require(self.dest not in vars(namespace),'duplicate '+option_string)
+        setattr(namespace,self.dest,values)
+
+def main():
+    parser=argparse.ArgumentParser(prog='allow-network',allow_abbrev=False,
+                  formatter_class=argparse.RawDescriptionHelpFormatter,epilog=HELP)
+    modes=parser.add_mutually_exclusive_group()
+    modes.add_argument('--preview',nargs='?',metavar='CONFIG',const=str(CFG/'host.json'),
+                       help='print base policy without touching the firewall')
+    for mode in ('trial','lock','unlock','status','probe','reap'):
+        modes.add_argument('--'+mode,action='store_true')
+    modes.add_argument('--boot',action='store_true',help=argparse.SUPPRESS)
+    modes.add_argument('--sign',metavar='KEY')
+    modes.add_argument('--expire',help=argparse.SUPPRESS)
+    parser.add_argument('--boxed',action='store_true',help=argparse.SUPPRESS)
+    parser.add_argument('--root',action='store_true',help='trusted package manager only')
+    parser.add_argument('--only',action='store_true',help='only the specified LAN IP')
+    parser.add_argument('--port',type=int,action=Once,default=argparse.SUPPRESS,help='limit LAN TCP/UDP destination port')
+    parser.add_argument('--ttl',type=int,action=Once,default=argparse.SUPPRESS,help='maximum job lifetime in seconds')
+    parser.add_argument('-l','--local',metavar='IPv4',action=Once,default=argparse.SUPPRESS)
+    parser.add_argument('--display',action=Once,default=argparse.SUPPRESS,help='wayland-N for the desktop user')
+    parser.add_argument('cmd',nargs=argparse.REMAINDER)
+    a=parser.parse_args()
+    for key,value in dict(ttl=600,display='wayland-0',local=None,port=None).items():
+        vars(a).setdefault(key,value)
+    for fd in (0,1,2):
+        os.fstat(fd)
+    if a.cmd[:1]==['--']:
+        a.cmd.pop(0)
+    admin=any((a.probe,a.reap,a.boot,a.trial,a.lock,a.unlock,a.status,a.preview is not None,a.expire is not None,a.sign is not None))
+    require(not (admin and (a.cmd or a.boxed or a.root or a.local is not None or a.only or a.port is not None
+                           or a.ttl!=600 or a.display!='wayland-0')),
+            'never combine administrative modes and program requests')
+    if a.sign is not None:
+        return sign(a.sign)
+    if not admin:
+        require(a.cmd,'specify a command; see --help')
+    if a.preview is not None:
+        print(baseline(validate(json.loads(Path(a.preview).read_text()))))
+        return 0
+    if os.geteuid()!=0:
+        require(not admin,'run administrative modes explicitly as root')
+        rootfile(BIN)
+        # This client is not an authority. The root side checks an independent signature.
+        for x in ('/usr/bin/doas','/usr/bin/sudo'):
+            if Path(x).is_file():
+                os.execv(x,[x,*(['-k','--'] if x.endswith('/sudo') else []),BIN,*sys.argv[1:]])
+        raise ValueError('doas/sudo absent')
+    require(os.getuid()==0,'no setuid')
+    os.umask(0o077)
+    os.chdir('/')
+    RUN.mkdir(mode=0o755,exist_ok=True)
+    rootfile(RUN,True)
+    RUN.chmod(0o755)
+    if a.unlock:
+        require(prompt('This restores the original IP policy. Type UNLOCK: ')=='UNLOCK','cancelled')
+    if a.expire is not None or a.unlock:
+        with locked():
+            return disarm(a.expire)
+    if a.reap:
+        preflight()
+        with locked():
+            return reap()
+    cfg,owner=read_config()
+    keyline((CFG/'owner.pub').read_text())
+    if a.probe:
+        probe(cfg)
+        print('nft --check passed for base and temporary rules. No policy installed.')
+        return 0
+    if a.trial or a.lock or a.boot:
+        with locked():
+            return arm(cfg,a.trial,a.boot)
+    preflight()
+    with locked():
+        state=live(cfg)
+    if a.status:
+        print('base and grants verified; grants =',len(state['grants']),'trial =',state['trial'])
+        print(call([NFT,'-a','list','table','inet',TABLE]).decode())
+        return 0
+    if 'SUDO_UID' in os.environ:
+        require(os.environ['SUDO_UID']==str(owner.pw_uid),'not configured owner')
+    if 'DOAS_USER' in os.environ:
+        require(os.environ['DOAS_USER']==owner.pw_name,'not configured owner')
+    require(10<=a.ttl<=7200,'--ttl range: 10..7200 seconds')
+    require(re.fullmatch(r'wayland-[0-9]{1,3}',a.display),'invalid Wayland name')
+    ip=local_ip(a.local,cfg)
+    permit('an'+'0'*24,ip,a.only,a.port,a.ttl)
+    remaining(state,a.ttl)
+    argv=resolve(a.cmd,a.boxed,a.root)
+    sha256=executable_hash(argv[0])
+    approve(dict(argv=argv,root=a.root,owner=owner.pw_name,lan=ip,lan_port=a.port,
+                 uid=0 if a.root else owner.pw_uid,executable_sha256=sha256,generation=state['token'],
+                 internet=not a.only,seconds=a.ttl,display=a.display,network=cfg,
+                 guard=state['digest'],trial=state['trial']))
+    require(read_config()==(cfg,owner),'configuration or owner changed')
+    return launch(cfg,owner,argv,ip,a.only,a.port,a.ttl,a.root,a.display,state['token'],sha256)
+
+if __name__=='__main__':
+    try:
+        signal.signal(signal.SIGTERM,lambda *_:sys.exit(143))
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except sp.CalledProcessError as e:
+        print('allow-network: operation denied/failed',ascii(e.stderr or e.returncode),file=sys.stderr)
+        sys.exit(125)
+    except (OSError,KeyError,TypeError,ValueError,sp.SubprocessError,EOFError,RecursionError) as e:
+        print('allow-network: stopped:',ascii(str(e)),file=sys.stderr)
+        sys.exit(125)

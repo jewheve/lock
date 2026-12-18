@@ -1,0 +1,537 @@
+#!/usr/bin/python3 -IS
+"""sandbox v0.3 (lab). Generic shared-kernel process confinement.
+No IP firewall in this launcher. Use the independent host guard for egress.
+Start as an ordinary trusted caller. Never setuid or delegate launch options.
+"""
+import argparse
+import codecs
+import ctypes as c
+import errno
+import fcntl
+import os
+import platform
+import re
+import resource
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+BWRAP = '/usr/bin/bwrap'
+MB = 1024 * 1024
+ENV = dict(PATH='/usr/bin:/usr/sbin', LANG='C.UTF-8', HOME='/home/box',
+           USER='box', LOGNAME='box', SHELL='/bin/sh', TERM='dumb',
+           XDG_RUNTIME_DIR='/run/user', TMPDIR='/tmp')
+EXAMPLES = """No application profiles. Host network policy remains in effect.
+  sandbox --check
+  sandbox --file ./notes.txt wc -l /in/notes.txt
+  sandbox --exec-file ./my-tool --version
+  sandbox allow-network -l 10.0.0.20 --only ssh -T user@10.0.0.20 id
+  sandbox --gui chromium --ozone-platform=wayland
+Requires non-setuid bwrap and libseccomp. No GUI by default, no host stdin,
+no private network namespace. Raw output if redirected. --gui intentionally
+exposes Wayland and more kernel interfaces and needs Landlock ABI 6.
+Never retry an incompatible browser with its internal sandbox disabled."""
+# Check the actual execution environment before passing control to the app.
+# Never rely on assert (it is removable with python -O).
+CHECK_BOOT = r"""
+import ctypes as C, os, stat, sys
+def require(condition):
+    if not condition:
+        sys.exit("sandbox: incomplete confinement, refusing exec")
+gui, expected_uid, expected_gid = map(int,sys.argv[1:4])
+del sys.argv[1:4]
+l=C.CDLL(None,use_errno=True)
+require(os.getuid()==os.geteuid()==expected_uid!=0 and os.getgid()==os.getegid()==expected_gid!=0)
+require(os.getpid()==2 and os.getppid()==1 and os.getcwd()=='/home/box')
+require(l.prctl(39,0,0,0,0)==1 and l.prctl(21,0,0,0,0)==2)
+hdr=(C.c_uint32*2)(0x20080522,0)
+caps=(C.c_uint32*6)()
+require(l.capget(hdr,caps)==0 and not any(caps))
+require(all(os.statvfs(path).f_flag & os.ST_RDONLY for path in ('/', '/usr/bin', '/etc/passwd')))
+require(not os.path.exists('/sys') and bool(gui)==os.path.exists('/proc'))
+require(all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (1,2)))
+require(os.fstat(0).st_rdev==os.stat('/dev/null').st_rdev and stat.S_ISCHR(os.fstat(0).st_mode))
+# Query the actual Unix socket policy in CLI mode, even on hosts where
+# another inherited seccomp filter already exists.
+if not gui:
+    import errno, socket
+    try:
+        socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+    except OSError as exc:
+        require(exc.errno==errno.EPERM)
+    else:
+        require(False)
+"""
+# GUI boot guard. Run inside the completed mount/PID sandbox before the app.
+# Scope AF_UNIX abstract sockets and signals, including descendants.
+GUI_BOOT = r"""
+import ctypes as C, os, sys
+l = C.CDLL(None,use_errno=True)
+def need(ok):
+    if not ok:
+        sys.exit('sandbox: GUI requires Landlock ABI 6 and an enforced IPC scope')
+need(l.syscall(444,0,0,1)>=6)
+attr=(C.c_uint64*3)(0,0,3)
+fd=l.syscall(444,C.byref(attr),C.sizeof(attr),0)
+need(fd>=0 and l.syscall(446,fd,0)==0)
+os.close(fd)
+"""
+# Positive list. No ptrace, io_uring,
+# module loading, BPF, mount operations, keyrings or userfaultfd.
+ALLOW = """
+access faccessat faccessat2 open openat openat2 close close_range read readv
+pread64 preadv preadv2 write writev pwrite64 pwritev pwritev2 lseek fcntl
+dup dup2 dup3 pipe pipe2 fstat stat lstat newfstatat statx statfs fstatfs
+readlink readlinkat getdents getdents64 getcwd chdir fchdir mkdir mkdirat
+rmdir unlink unlinkat rename renameat renameat2 link linkat symlink symlinkat
+creat truncate ftruncate chmod fchmod fchmodat fchmodat2 utime utimes utimensat
+umask flock fsync fdatasync sync_file_range fadvise64 fallocate sendfile
+copy_file_range getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr
+mmap munmap mprotect mremap madvise brk msync mincore membarrier arch_prctl
+capget getpid getppid gettid getpgrp getpgid setpgid setsid getsid getuid getgid
+geteuid getegid getgroups getresuid getresgid getrlimit setrlimit prlimit64
+getrusage getpriority getcpu uname sysinfo times getrandom
+rt_sigaction rt_sigprocmask rt_sigpending rt_sigreturn rt_sigsuspend
+rt_sigtimedwait sigaltstack tgkill tkill kill restart_syscall
+sched_getaffinity sched_yield sched_getparam sched_getscheduler
+sched_get_priority_min sched_get_priority_max set_tid_address set_robust_list
+rseq futex futex_waitv wait4 waitid exit exit_group execve fork vfork
+alarm setitimer getitimer nanosleep clock_nanosleep clock_gettime
+clock_getres gettimeofday time timerfd_create timerfd_settime timerfd_gettime
+select pselect6 poll ppoll epoll_create epoll_create1 epoll_ctl epoll_wait
+epoll_pwait epoll_pwait2 eventfd eventfd2 signalfd signalfd4
+getsockname getpeername getsockopt setsockopt recvfrom sendto recvmsg sendmsg
+shutdown
+""".split()
+
+class Compare(c.Structure):
+    _fields_ = [('arg',c.c_uint),('op',c.c_int),('a',c.c_uint64),('b',c.c_uint64)]
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+def seccomp(gui):
+    lib = c.CDLL('libseccomp.so.2')
+    def fn(name, ret, *args):
+        f = getattr(lib, 'seccomp_' + name)
+        f.argtypes, f.restype = args, ret
+        return f
+    ptr, i, u = c.c_void_p, c.c_int, c.c_uint32
+    init = fn('init', ptr, u)
+    resolve = fn('syscall_resolve_name', i, c.c_char_p)
+    add = fn('rule_add_array', i, ptr,u,i,u,c.POINTER(Compare))
+    export = fn('export_bpf', i, ptr,i)
+    release = fn('release', None, ptr)
+    permit = 0x7fff0000
+    ctx = init(0x50000 | errno.EPERM)
+    check(ctx, 'seccomp unavailable')
+    def rule(name, cmp=None, action=permit, required=True):
+        nr = resolve(name.encode('ascii'))
+        if nr < 0 and not required:  # Architecture-dependent entries remain denied.
+            return
+        check(nr >= 0 and add(ctx, action, nr, int(cmp is not None),
+                              c.byref(cmp) if cmp is not None else None) == 0,
+              'cannot install rule for ' + name)
+    try:
+        for name in ALLOW:
+            rule(name, required=False)
+        # clone3 passes flags by pointer. ENOSYS lets glibc use filtered clone.
+        rule('clone3', action=0x50000 | errno.ENOSYS)
+        def socket_rule(name, family, kind, protocol):
+            nr=resolve(name.encode('ascii'))
+            filters=(Compare*3)(Compare(0,4,family,0),Compare(1,7,15,kind),Compare(2,4,protocol,0))
+            check(nr>=0 and add(ctx,permit,nr,3,filters)==0,'socket filter unavailable')
+        # A connected UNIX datagram endpoint can be re-addressed. Only
+        # created-in-pairs stream sockets are needed by the CLI.
+        if gui:
+            rule('socketpair', Compare(0,4,1,0))
+        else:
+            socket_rule('socketpair',1,1,0)
+        for family in (2,10):  # IPv4, IPv6. Network grants belong to nftables.
+            for kind,protocol in ((1,6),(2,17)):
+                socket_rule('socket',family,kind,0)
+                socket_rule('socket',family,kind,protocol)
+        for call in ('bind','connect','listen','accept4','accept','sendmmsg','recvmmsg'):
+            rule(call, required=call!='accept')
+        if gui:
+            rule('socket',Compare(0,4,1,0))
+            for name in ('landlock_create_ruleset','landlock_restrict_self','memfd_create',
+                         'seccomp','chroot','capset','setresgid','setresuid','setgroups',
+                         'sched_setaffinity','eventfd2','epoll_pwait','getpriority',
+                         'inotify_init1','inotify_add_watch','inotify_rm_watch','sysinfo',
+                         'getresgid','getresuid','setpriority','sysinfo'):
+                if name not in ALLOW:
+                    rule(name)
+            # Nested browser confinement. Still deny mount, setns and ptrace.
+            rule('clone',Compare(0,7,0x06020080,0))
+            rule('unshare',Compare(0,7,0xffffffffafffffff,0)) # USER and NET only
+            for op in (22,24,28,47,0x53564d41,0x59616d61):
+                rule('prctl',Compare(0,4,op,0))
+        else:
+            rule('clone', Compare(0,7,0x7e020080,0))
+        for code in (0x5401,0x5413,0x541b,0x5421,0x5450,0x5451):
+            rule('ioctl',Compare(1,4,code,0))
+        for op in (1,2,3,4,15,16,21,23,27,38,39): # common process-local prctl
+            rule('prctl',Compare(0,4,op,0))
+        fd = new_memfd('sandbox-filter')
+        try:
+            check(export(ctx,fd)==0, 'seccomp BPF export failed')
+            seal(fd)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    finally:
+        release(ctx)
+
+def new_memfd(name):
+    return os.memfd_create(name,os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
+
+def seal(fd):
+    mask=fcntl.F_SEAL_WRITE|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SEAL
+    fcntl.fcntl(fd,fcntl.F_ADD_SEALS,mask)
+    check(fcntl.fcntl(fd,fcntl.F_GET_SEALS)&mask==mask,'cannot seal input')
+    os.lseek(fd,0,0)
+
+def pinned(path):
+    # openat2 on both supported architectures. Reject all symlinks in
+    # the path. O_PATH lets us check the type without opening a device.
+    raw=os.fsencode(path)
+    check(b'\0' not in raw,'invalid path')
+    how=(c.c_uint64*3)(os.O_PATH|os.O_CLOEXEC,0,0x04|0x02)
+    linux=c.CDLL(None,use_errno=True)
+    linux.syscall.restype=c.c_long
+    fd=linux.syscall(437,-100,raw,c.byref(how),c.sizeof(how))
+    if fd<0:
+        err=c.get_errno()
+        raise OSError(err,'openat2 (no symlinks): '+os.strerror(err),path)
+    return fd
+
+def stamp(st):
+    return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+
+def snapshot(path, executable=False):
+    name=os.path.basename(path)
+    check(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}',name),
+          'use a plain ASCII filename without a leading dot or dash')
+    pin=pinned(path)
+    try:
+        st=os.fstat(pin)
+        check(stat.S_ISREG(st.st_mode) and st.st_size<=16*MB,
+              'only regular files up to 16 MiB are accepted')
+        # Do not import dynamic kernel files even if they look regular.
+        buf=(c.c_long*64)()
+        check(c.CDLL(None).fstatfs(pin,c.byref(buf))==0 and
+              buf[0] not in (0x9fa0,0x62656572,0x63677270,0x27e0eb,0x64626720,0x74726163),
+              'unsupported pseudo-filesystem')
+        if executable:
+            check(st.st_mode & 0o111 and not st.st_mode & 0o6000 and
+                  not os.statvfs('/proc/self/fd/'+str(pin)).f_flag & os.ST_NOEXEC and
+                  os.access('/proc/self/fd/'+str(pin),os.X_OK),
+                  'executable input must be executable, non-setid, on an executable filesystem')
+        # Reopen only our own pinned object, never the user-controlled path.
+        with open('/proc/self/fd/'+str(pin),'rb',buffering=0) as f:
+            check(stamp(os.fstat(f.fileno()))==stamp(st),'input changed before read')
+            data=f.read(16*MB+1)
+            check(len(data)==st.st_size and stamp(os.fstat(f.fileno()))==stamp(st),
+                  'unstable or incomplete input')
+            return name,data
+    finally:
+        os.close(pin)
+
+def build(command, files, gui=False, bundle=None, exec_file=False):
+    fds=[]
+    try:
+        return construct(command,files,gui,bundle,exec_file,fds)
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+
+def construct(command, files, gui, bundle, exec_file, fds):
+    uid, gid = os.getuid(), os.getgid()
+    check(uid != 0 and gid != 0 and os.geteuid()==uid and os.getegid()==gid,
+          'use an ordinary account without sudo or doas')
+    check(platform.system()=='Linux' and platform.machine() in ('x86_64','aarch64')
+          and c.sizeof(c.c_void_p)==8, 'requires 64-bit Linux x86_64 or aarch64')
+    st = os.stat(BWRAP)
+    check(st.st_uid==os.stat('/usr/bin').st_uid and not st.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022),
+          'require a non-setuid, non-group/world-writable system bwrap')
+    check(len(files) <= 8, 'maximum 8 input files')
+    a = [BWRAP,'--unshare-user','--unshare-ipc','--unshare-pid',
+         '--unshare-uts','--unshare-cgroup','--disable-userns','--assert-userns-disabled',
+         '--cap-drop','ALL','--new-session','--die-with-parent','--hostname','box',
+         '--clearenv']
+    for k,v in ENV.items():
+        a.extend(['--setenv',k,v])
+    for part in ('bin','sbin','lib','lib64','libexec','share'):
+        src = '/usr/'+part
+        if os.path.isdir(src):
+            a.extend(['--ro-bind',src,src])
+    if bundle is not None:
+        check(re.fullmatch(r'/opt/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+){0,2}',bundle)
+              and os.path.realpath(bundle)==bundle and os.path.isdir(bundle),
+              'expected an existing vendor directory under /opt')
+        current=bundle
+        while current!='/':
+            info=os.lstat(current)
+            check(info.st_uid==0 and not info.st_mode & 0o022,'untrusted vendor path')
+            current=os.path.dirname(current)
+        fd=pinned(bundle)
+        fds.append(fd)
+        check(stat.S_ISDIR(os.fstat(fd).st_mode) and os.fstat(fd).st_uid==0,'vendor directory changed')
+        a.extend(['--ro-bind-fd',str(fd),bundle])
+    for part in ('bin','sbin','lib','lib64'):
+        if os.path.isdir('/'+part):
+            check(os.path.realpath('/'+part)==os.path.realpath('/usr/'+part),
+                  'requires merged /usr for /'+part)
+            a.extend(['--symlink','usr/'+part,'/'+part])
+    if gui:
+        a.remove('--disable-userns')
+        a.remove('--assert-userns-disabled')
+        a.extend(['--proc','/proc','--remount-ro','/proc'])
+    a.extend(['--dev','/dev',
+              '--size',str(16*MB),'--tmpfs','/dev/shm',
+              '--size',str(64*MB),'--tmpfs','/tmp',
+              '--size',str(64*MB),'--tmpfs','/home',
+              '--perms','0700','--dir','/home/box',
+              '--size',str(8*MB),'--tmpfs','/run',
+              '--perms','0700','--dir','/run/user',
+              '--dir','/in','--dir','/etc','--dir','/var',
+              '--symlink','../tmp','/var/tmp','--chdir','/home/box'])
+    def blob(dst, data, mode='0444'):
+        fd = new_memfd('sandbox-data')
+        fds.append(fd)
+        check(os.write(fd,data)==len(data),'short memfd write')
+        seal(fd)
+        a.extend(['--perms',mode,'--ro-bind-data',str(fd),dst])
+    blob('/etc/passwd',f'box:x:{uid}:{gid}:box:/home/box:/bin/sh\n'.encode())
+    blob('/etc/group',f'box:x:{gid}:\n'.encode())
+    blob('/etc/hosts',b'127.0.0.1 localhost box\n')
+    blob('/etc/nsswitch.conf',b'passwd: files\ngroup: files\nhosts: files dns\n')
+    names = set()
+    total=0
+    if exec_file:
+        name,data=snapshot(command[0],True)
+        names.add(name)
+        total=len(data)
+        blob('/in/'+name,data,'0500')
+        command=['/in/'+name,*command[1:]]
+    for item in files:
+        name,data = snapshot(item)
+        total+=len(data)
+        check(total<=32*MB,'aggregate input exceeds 32 MiB')
+        check(name not in names,'duplicate input name')
+        names.add(name)
+        blob('/in/'+name,data,'0400')
+    # Provide numeric resolvers and public CA material, never the /etc tree.
+    try:
+        with open('/etc/resolv.conf','rb') as cfg:
+            addresses = [v.split()[1] for v in cfg.read(32768).splitlines()
+                         if v.split()[:1]==[b'nameserver'] and len(v.split())>=2
+                         and re.fullmatch(rb'[0-9A-Fa-f:.]+',v.split()[1])]
+    except FileNotFoundError:
+        addresses=[]
+    blob('/etc/resolv.conf',b''.join(b'nameserver '+ip+b'\n' for ip in addresses[:3]))
+    if gui:
+        wd = os.environ.get('WAYLAND_DISPLAY','wayland-0')
+        check(re.fullmatch(r'wayland-[0-9]+',wd),'expected wayland-N')
+        src=f'/run/user/{uid}/'+wd
+        fd=pinned(src)
+        fds.append(fd)
+        st=os.fstat(fd)
+        check(stat.S_ISSOCK(st.st_mode) and st.st_uid==uid,'requires owned Wayland socket')
+        a.extend(['--ro-bind-fd',str(fd),'/run/user/'+wd,'--setenv','WAYLAND_DISPLAY',wd,
+                  '--setenv','XDG_SESSION_TYPE','wayland','--setenv','GDK_BACKEND','wayland',
+                  '--setenv','QT_QPA_PLATFORM','wayland','--setenv','LANG','C.UTF-8'])
+        if os.path.isdir('/etc/fonts'):
+            a.extend(['--ro-bind','/etc/fonts','/etc/fonts'])
+    bootstrap=CHECK_BOOT+(GUI_BOOT if gui else '')+'\nos.execvp(sys.argv[1],sys.argv[1:])'
+    command=['/usr/bin/python3','-IS','-c',bootstrap,str(int(gui)),str(uid),str(gid),*command]
+    # Only the public trust bundle. Do not mount /etc/ssl or /etc/pki.
+    for bundle in ('/etc/ssl/certs/ca-certificates.crt','/etc/pki/tls/certs/ca-bundle.crt'):
+        if os.path.isfile(bundle):
+            with open(bundle,'rb') as cert:
+                ca = cert.read(4*MB+1)
+            check(len(ca)<=4*MB,'oversize CA bundle')
+            blob('/etc/ssl/certs/ca-certificates.crt',ca)
+            a.extend(['--setenv','SSL_CERT_FILE','/etc/ssl/certs/ca-certificates.crt',
+                      '--setenv','CURL_CA_BUNDLE','/etc/ssl/certs/ca-certificates.crt'])
+            break
+    fds.append(seccomp(gui))
+    a.extend(['--remount-ro','/','--seccomp',str(fds[-1]),'--',*command])
+    return a,fds
+
+def limit(what, value):
+    _,hard = resource.getrlimit(what)
+    v = value if hard==resource.RLIM_INFINITY else min(value,hard)
+    resource.setrlimit(what,(v,v))
+
+def prepare_child(gui=False):
+    # The launcher is single-threaded and passes only explicitly listed fds.
+    os.umask(0o077)
+    check(c.CDLL(None).prctl(38,1,0,0,0)==0,'no_new_privs')
+    limit(resource.RLIMIT_CORE,0)
+    limit(resource.RLIMIT_FSIZE,64*MB)
+    limit(resource.RLIMIT_NOFILE,2048 if gui else 256)
+    limit(resource.RLIMIT_CPU,120)
+    if not gui:
+        limit(resource.RLIMIT_AS,1024*MB)
+    limit(resource.RLIMIT_MEMLOCK,0)
+    limit(resource.RLIMIT_NPROC,1024 if gui else 512)  # per real UID; not a cgroup
+
+def error(msg):
+    print('sandbox:',ascii(msg),file=sys.stderr)
+
+def display(fd,data,decoder=None,final=False):
+    # Never forward an untrusted terminal control sequence to a real TTY.
+    # A pipe or redirected file intentionally preserves the original bytes.
+    if decoder is not None:
+        decoded = decoder.decode(data, final=final)
+        safe = ''.join(ch if ch.isprintable() or ch in ('\n','\t')
+                       else ascii(ch)[1:-1] for ch in decoded)
+        data = safe.encode('utf-8')
+    while data:
+        data = data[os.write(fd,data):]
+
+def supervise(p,deadline):
+    decoders = {fd: codecs.getincrementaldecoder('utf-8')('backslashreplace')
+                for fd in (1,2) if os.isatty(fd)}
+    with selectors.DefaultSelector() as s:
+        for stream,fd in ((p.stdout,1),(p.stderr,2)):
+            s.register(stream,selectors.EVENT_READ,fd)
+        remaining = 16 * MB
+        while s.get_map():
+            wait = deadline-time.monotonic()
+            if wait<=0:
+                raise TimeoutError
+            for key,_ in s.select(wait):
+                chunk = os.read(key.fd,32768)
+                if not chunk:
+                    display(key.data,b'',decoders.get(key.data),True)
+                    s.unregister(key.fd)
+                    continue
+                remaining -= len(chunk)
+                if remaining < 0:
+                    error('output limit reached')
+                    return 125
+                display(key.data,chunk,decoders.get(key.data))
+        rc = p.wait(timeout=max(0,deadline-time.monotonic()))
+        return rc if rc>=0 else 128-rc
+
+def timeout_signal(signum,frame):
+    raise TimeoutError
+
+def run(command,files,secs,gui=False,bundle=None,exec_file=False):
+    argv,fds = build(command,files,gui,bundle,exec_file)
+    try:
+        p = subprocess.Popen(argv,env={'PATH':'/usr/bin:/usr/sbin','LANG':'C'},
+                 cwd='/',pass_fds=fds,stdin=subprocess.DEVNULL,
+                 stdout=subprocess.PIPE,stderr=subprocess.PIPE,preexec_fn=lambda:prepare_child(gui))
+    finally:
+        for fd in fds:
+            os.close(fd)
+    try:
+        signal.signal(signal.SIGALRM,timeout_signal)
+        signal.alarm(secs)
+        return supervise(p,time.monotonic()+secs)
+    except (TimeoutError,subprocess.TimeoutExpired):
+        error('wall time limit reached')
+        return 124
+    finally:
+        signal.alarm(0)
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+        p.stdout.close()
+        p.stderr.close()
+
+PROBE = r"""
+import os,socket,ctypes,errno,resource
+def test(condition,name):
+    if not condition:
+        raise SystemExit('FAILED: '+name)
+    print('OK',name)
+test(os.getuid()!=0 and os.environ['HOME']=='/home/box' and os.getcwd()=='/home/box','identity and private home')
+test(not any(os.path.exists(p) for p in ('/sys','/proc','/root','/var/run','/etc/shadow','/dev/kvm','/dev/net/tun','/usr/local','/opt')), 'hidden paths')
+test(not any(v in os.environ for v in ('SSH_AUTH_SOCK','DBUS_SESSION_BUS_ADDRESS','DISPLAY','WAYLAND_DISPLAY','SANDBOX_CANARY')),'environment')
+lib=ctypes.CDLL(None,use_errno=True)
+test(lib.prctl(39,0,0,0,0)==1 and lib.prctl(21,0,0,0,0)==2,'no-new-privileges and seccomp')
+test(lib.unshare(0x10000000)==-1 and ctypes.get_errno()==errno.EPERM,'nested namespaces refused')
+test(os.getppid()==1 and os.getpid()==2,'private PID namespace')
+buf = (ctypes.c_uint32*2)(0x20080522,0)
+caps = (ctypes.c_uint32*6)()
+test(lib.capget(buf,caps)==0 and not any(caps),'empty effective, permitted and inherited capabilities')
+test(resource.getrlimit(resource.RLIMIT_CORE)==(0,0),'core dump limit')
+for family in (socket.AF_UNIX, socket.AF_NETLINK):
+    try: x=socket.socket(family,socket.SOCK_STREAM)
+    except OSError as e: test(e.errno==errno.EPERM,'deny '+family.name)
+    else: raise SystemExit('FAILED: sockets available')
+try:
+    socket.socketpair(type=socket.SOCK_DGRAM)
+except OSError as e:
+    test(e.errno==errno.EPERM,'deny UNIX datagram socket pairs')
+else:
+    raise SystemExit('FAILED: unexpected datagram pair')
+test(os.statvfs('/').f_flag & os.ST_RDONLY,'read-only root')
+import threading
+out=[]
+t=threading.Thread(target=lambda:out.append(1))
+t.start()
+t.join()
+test(out==[1],'thread creation under filtered clone')
+with open('/tmp/check','w') as handle: handle.write('ok')
+test(os.listdir('/in')==[] and os.listdir('/home')==['box'],'fresh input and home')
+import sys
+sys.stdout.flush()
+pid = os.fork()
+if pid==0:
+    os._exit(0)
+test(os.waitpid(pid,0)[1]==0,'subprocess')
+"""
+def main():
+    parser=argparse.ArgumentParser(prog='sandbox',allow_abbrev=False,
+                   formatter_class=argparse.RawDescriptionHelpFormatter,epilog=EXAMPLES)
+    parser.add_argument('--check',action='store_true')
+    parser.add_argument('--gui',action='store_true',help='Wayland only, experimental')
+    parser.add_argument('--file',action='append',default=[],help='snapshot a file at /in/BASENAME')
+    parser.add_argument('--exec-file',action='store_true',help='execute an explicit local snapshot in /in')
+    parser.add_argument('--bundle',help='read-only vendor directory under /opt')
+    parser.add_argument('--seconds',type=int,default=120)
+    parser.add_argument('cmd',nargs=argparse.REMAINDER)
+    o=parser.parse_args()
+    check(os.getuid()!=0 and os.geteuid()==os.getuid(),'run as ordinary user')
+    for fd in (0,1,2):
+        os.fstat(fd)
+    check(1<=o.seconds<=3600,'time must be 1..3600 seconds')
+    if o.check:
+        check(not(o.cmd or o.gui or o.file or o.bundle or o.exec_file),'use --check alone')
+        os.environ['SANDBOX_CANARY']='must not appear inside'
+        return run(['/usr/bin/python3','-IS','-c',PROBE],[],o.seconds)
+    if o.cmd[:1]==['--']:
+        o.cmd.pop(0)
+    if not o.cmd:
+        parser.print_help()
+        return 2
+    if o.cmd[0]=='allow-network':
+        # Compose outside-in. No privileged program is run by a sandboxed child.
+        check(not(o.gui or o.file or o.bundle or o.exec_file or o.seconds!=120),
+              'use allow-network OPTIONS sandbox OPTIONS PROGRAM for custom options')
+        path='/usr/local/bin/allow-network'
+        os.execv(path,[path,'--boxed',*o.cmd[1:]])
+    return run(o.cmd,o.file,o.seconds,o.gui,o.bundle,o.exec_file)
+
+if __name__=='__main__':
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(141)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError,ValueError,subprocess.SubprocessError,AttributeError) as exc:
+        error(str(exc))
+        sys.exit(125)
