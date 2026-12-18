@@ -136,6 +136,15 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, net['baseline'](CONFIG))
 
+    def test_duplicate_policy_fields_are_rejected(self):
+        self.config.write_bytes(b'{"interface":"eth1",' + net['pack'](CONFIG)[1:])
+        result = self.preview()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('duplicate JSON field', result.stderr)
+        self.assertEqual(result.stdout, '')
+        with self.assertRaises(ValueError):
+            net['parse_json'](br'{"grants":{"tag":1,"t\u0061g":2}}')
+
     def test_lan_preview(self):
         result = self.preview('-l', '10.0.0.20', '--only', '--port', '22',
                               '--protocol', 'tcp', '--ttl', '20')

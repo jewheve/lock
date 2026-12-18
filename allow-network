@@ -59,6 +59,14 @@ def require(ok,msg):
 def pack(obj):
     return json.dumps(obj,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('ascii')
 
+def parse_json(data):
+    # A repeated policy field must never silently replace an earlier value.
+    def unique(pairs):
+        result=dict(pairs)
+        require(len(pairs)==len(result),'duplicate JSON field')
+        return result
+    return json.loads(data,object_pairs_hook=unique)
+
 def b64(b):
     return base64.b64encode(b).decode('ascii')
 
@@ -77,7 +85,7 @@ def rootfile(p,directory=False):
 def read_config():
     rootfile(CFG/'host.json')
     rootfile(CFG/'owner.pub')
-    cfg=json.loads((CFG/'host.json').read_text())
+    cfg=parse_json((CFG/'host.json').read_text())
     cfg=validate(cfg)
     account=pwd.getpwnam(cfg['owner'])
     require(account.pw_uid>0 and account.pw_gid>0,'choose a non-root owner')
@@ -164,7 +172,7 @@ def nft(script,probe=False):
     call([NFT,*(['-c'] if probe else []),'-f','-'],input=script.encode('ascii'))
 
 def table():
-    return json.loads(call([NFT,'-n','-j','-a','list','table','inet',TABLE]))['nftables']
+    return parse_json(call([NFT,'-n','-j','-a','list','table','inet',TABLE]))['nftables']
 
 @contextmanager
 def locked():
@@ -179,7 +187,7 @@ def save(state):
 
 def load():
     rootfile(RUN/'guard')
-    state=json.loads((RUN/'guard').read_bytes())
+    state=parse_json((RUN/'guard').read_bytes())
     require(state['version']==3 and re.fullmatch('[0-9a-f]{32}',state['token']),
             'unexpected state version or token')
     return state
@@ -495,7 +503,7 @@ def verify(message,signature,public,base):
 
 def challenge(message,now=None):
     require(0<len(message)<=2800,'request too large, empty, or invalid')
-    doc=json.loads(message)
+    doc=parse_json(message)
     fields=set('domain nonce issued host argv root owner uid network lan lan_port internet seconds display guard generation trial executable_sha256'.split())
     # An absent field retains the original two-protocol wire format.
     if isinstance(doc,dict) and 'protocol' in doc:
@@ -761,7 +769,7 @@ def main():
         a.cmd.pop(0)
     if a.preview is not None:
         require(not (a.cmd or execution_options),'preview takes network options only')
-        cfg=validate(json.loads(Path(a.preview).read_text()))
+        cfg=validate(parse_json(Path(a.preview).read_text()))
         script=baseline(cfg)
         if grant_options:
             ip=local_ip(a.local,cfg)
