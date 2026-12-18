@@ -41,11 +41,12 @@ DENY = tuple(map(ipaddress.ip_network, """
 """.split()))
 HELP="""Run --preview first. The separate, machine-wide guard must be active.
   allow-network curl https://example.org
-  allow-network -l 10.0.0.20 --only --port 22 sandbox --file /path/key ssh ...
+  allow-network -l 10.0.0.20 --only --protocol tcp --port 22 sandbox ssh ...
   allow-network --root dnf makecache
   allow-network --sign ~/.ssh/approval  (on the trusted signer)
 -l adds one private IPv4. --only removes public Internet. --port limits that
-LAN address only. TCP/UDP over IPv4, one uplink, static routing. No IPv6.
+LAN address only. --protocol restricts the entire grant, including DNS.
+Default: TCP and UDP over IPv4, one uplink, static routing. No IPv6.
 The command and its children share a time-limited grant.
 --reap cleans registered grants for departed groups after an interruption.
 CAUTION: --trial and --lock block SSH, DHCP, loopback, forwarding and services.
@@ -130,7 +131,11 @@ def local_ip(spec,cfg):
             'use a single private unicast address in a configured LAN')
     return str(ip)
 
-def permit(tag,ip,only,port,seconds=600):
+def protocols(protocol):
+    require(protocol in (None,'tcp','udp'),'expected tcp or udp')
+    return ('tcp','udp') if protocol is None else (protocol,)
+
+def permit(tag,ip,only,port,seconds=600,protocol=None):
     require(re.fullmatch(r'an[0-9a-f]{24}',tag),'invalid unit')
     require(type(seconds) is int and 10<=seconds<=7200,'bad lifetime')
     require(not only or ip,'--only requires -l')
@@ -138,10 +143,10 @@ def permit(tag,ip,only,port,seconds=600):
     start=(f'add rule inet {TABLE} tickets socket cgroupv2 level 2 '
            f'"system.slice/{tag}.service" meta l4proto @{tag} ')
     end=f' comment "{tag}"\n'
-    # Two fixed protocol elements expire in the kernel even if the client
-    # dies. No packet path can refresh them. Both rules require this set.
+    # Every rule checks this timed set. Never insert an unapproved protocol.
+    elements=', '.join(f'{p} timeout {seconds}s' for p in protocols(protocol))
     lines=(f'add set inet {TABLE} {tag} {{ type inet_proto; flags timeout; }}\n'
-           f'add element inet {TABLE} {tag} {{ tcp timeout {seconds}s, udp timeout {seconds}s }}\n')
+           f'add element inet {TABLE} {tag} {{ {elements} }}\n')
     if ip:
         ip=str(ipaddress.IPv4Address(ip))
         require(any(ipaddress.IPv4Address(ip) in block for block in PRIV),'LAN IPv4 only')
@@ -221,22 +226,33 @@ def stable(item):
         return {k:stable(v) for k,v in item.items() if k!='expires'}
     return item
 
-def describe(group,count,seconds):
+def describe(group,count,seconds,protocol=None):
     rules=[x['rule'] for x in group if 'rule' in x]
     sets=[x['set'] for x in group if 'set' in x]
     require(len(rules)==count and len(sets)==1 and
-            sets[0]['type']=='inet_proto' and 'timeout' in sets[0]['flags'] and
-            len(sets[0].get('elem',[]))==2,'missing rules or missing/expired lease')
-    proto={str(e['elem']['val']) for e in sets[0]['elem']}
-    require(proto in ({'6','17'},{'tcp','udp'}),'unexpected leased protocols')
-    for element in sets[0]['elem']:
+            sets[0]['type']=='inet_proto' and 'timeout' in sets[0]['flags'],
+            'missing rules or invalid lease set')
+    elements=sets[0].get('elem',[])
+    if isinstance(elements,dict):
+        elements=[elements]
+    expected=set(protocols(protocol))
+    require(isinstance(elements,list) and len(elements)==len(expected),'missing or extra protocol')
+    names={'6':'tcp','17':'udp'}
+    actual=set()
+    for element in elements:
         t=element['elem']
-        require(t.get('timeout')==seconds and 0<t.get('expires',0)<=seconds,
+        value=str(t['val'])
+        actual.add(names.get(value,value))
+        require(t.get('timeout')==seconds and type(t.get('expires')) is int and 0<t['expires']<=seconds,
                 'lease has wrong duration or is expired')
+    require(actual==expected,'unexpected leased protocols')
     handles=[x['handle'] for x in rules]
     require(all(type(h) is int and h>0 for h in handles) and len(set(handles))==count,
             'invalid ticket handles')
-    return dict(digest=digest(stable(group)),handles=handles,seconds=seconds)
+    entry=dict(digest=digest(stable(group)),handles=handles,seconds=seconds)
+    if protocol is not None:
+        entry['protocol']=protocol
+    return entry
 
 def inspect(state,rows,adding=None):
     owned(state,rows)
@@ -245,7 +261,8 @@ def inspect(state,rows,adding=None):
     require(fixed==state['digest'] and set(groups)==set(expected)|({adding} if adding else set()),
             'guard or temporary grants changed')
     for tag,entry in expected.items():
-        require(describe(groups[tag],len(entry['handles']),entry['seconds'])==entry,'modified ticket')
+        require(describe(groups[tag],len(entry['handles']),entry['seconds'],
+                         entry.get('protocol'))==entry,'modified ticket')
     return groups
 
 def live(cfg,token=None):
@@ -314,7 +331,7 @@ def remaining(state,seconds):
         require(time.monotonic()+seconds+20<state['until'],
                 'insufficient trial time. Try a new trial and --ttl 20')
 
-def install(cfg,token,tag,ticket,seconds):
+def install(cfg,token,tag,ticket,seconds,protocol=None):
     state=live(cfg,token)
     remaining(state,seconds)
     require(tag not in state['grants'],'duplicate tag')
@@ -322,7 +339,7 @@ def install(cfg,token,tag,ticket,seconds):
     # No gate exists yet. Any read-back error prevents application exec.
     try:
         groups=inspect(state,table(),adding=tag)
-        entry=describe(groups[tag],ticket.count('add rule'),seconds)
+        entry=describe(groups[tag],ticket.count('add rule'),seconds,protocol)
         state['grants'][tag]=entry
         save(state)
         live(cfg,token)
@@ -368,10 +385,12 @@ def probe(cfg):
             break
     else:
         raise ValueError('no system.slice child cgroup to check against')
-    fake='an'+'0'*24
-    rules=permit(fake,'10.0.0.20',False,22)
-    rules=rules.replace('system.slice/'+fake+'.service','system.slice/'+cg.name)
-    nft(baseline(cfg,'0'*32)+rules,True)
+    script=baseline(cfg,'0'*32)
+    for index,protocol in enumerate((None,'tcp','udp')):
+        fake='an'+str(index)*24
+        rules=permit(fake,'10.0.0.20',False,22,protocol=protocol)
+        script+=rules.replace('system.slice/'+fake+'.service','system.slice/'+cg.name)
+    nft(script,True)
 
 def arm(cfg,trial,boot=False):
     preflight()
@@ -451,6 +470,10 @@ def challenge(message,now=None):
     require(0<len(message)<=2800,'request too large, empty, or invalid')
     doc=json.loads(message)
     fields=set('domain nonce issued host argv root owner uid network lan lan_port internet seconds display guard generation trial executable_sha256'.split())
+    # An absent field retains the original two-protocol wire format.
+    if isinstance(doc,dict) and 'protocol' in doc:
+        require(doc['protocol'] in ('tcp','udp'),'invalid protocol')
+        fields.add('protocol')
     require(type(doc) is dict and set(doc)==fields and pack(doc)==message and doc['domain']==DOMAIN,
             'unexpected or ambiguous challenge')
     require(type(doc['issued']) is int and abs((time.time() if now is None else now)-doc['issued'])<=150,
@@ -466,7 +489,7 @@ def challenge(message,now=None):
     require(cfg==doc['network'] and doc['owner']==cfg['owner'],'owner/config mismatch')
     ip=local_ip(doc['lan'],cfg)
     require(ip==doc['lan'],'non-canonical address')
-    permit('an'+'0'*24,ip,not doc['internet'],doc['lan_port'],doc['seconds'])
+    permit('an'+'0'*24,ip,not doc['internet'],doc['lan_port'],doc['seconds'],doc.get('protocol'))
     args=doc['argv']
     require(type(args) is list and args and all(type(x) is str and '\0' not in x for x in args),
             'invalid argument vector')
@@ -493,6 +516,7 @@ def prompt(question,seconds=150):
 def show(message):
     doc=challenge(message)
     print(json.dumps(doc,indent=2,ensure_ascii=True),file=sys.stderr)
+    print('Allowed transport:', ' + '.join(protocols(doc.get('protocol'))).upper(),file=sys.stderr)
     if doc['root']:
         print('WARNING: grants full root execution to this package manager.',file=sys.stderr)
     if doc['internet'] and doc['lan']:
@@ -572,7 +596,7 @@ if data['uid']!=0:
                XDG_SESSION_TYPE='wayland')
 os.execve(args[0],args,env)
 """
-def launch(cfg,account,args,ip,only,port,seconds,root,display,token,sha256):
+def launch(cfg,account,args,ip,only,port,seconds,root,display,token,sha256,protocol=None):
     with locked():
         remaining(live(cfg,token),seconds)
     require(executable_hash(args[0])==sha256,'executable changed while awaiting approval')
@@ -580,7 +604,7 @@ def launch(cfg,account,args,ip,only,port,seconds,root,display,token,sha256):
     tag='an'+secrets.token_hex(12)
     gate=RUN/tag
     cg=SLICE/(tag+'.service')
-    ticket=permit(tag,ip,only,port,seconds)
+    ticket=permit(tag,ip,only,port,seconds,protocol)
     dns=RUN/(tag+'.resolv')
     dns.write_text('nameserver '+cfg['dns']+'\noptions timeout:2 attempts:2\n')
     dns.chmod(0o644)
@@ -610,7 +634,7 @@ def launch(cfg,account,args,ip,only,port,seconds,root,display,token,sha256):
         require(cg.is_dir(),'cgroup creation timeout')
         with locked():
             require(cg.is_dir() and p.poll() is None,'job ended during approval')
-            install(cfg,token,tag,ticket,seconds)
+            install(cfg,token,tag,ticket,seconds,protocol)
             active=True
             require(cg.is_dir() and p.poll() is None,'job ended before gate opened')
             gate.touch(exist_ok=False)
@@ -666,13 +690,15 @@ def main():
     parser.add_argument('--boxed',action='store_true',help=argparse.SUPPRESS)
     parser.add_argument('--root',action='store_true',help='trusted package manager only')
     parser.add_argument('--only',action='store_true',help='only the specified LAN IP')
+    parser.add_argument('--protocol',choices=('tcp','udp'),action=Once,default=argparse.SUPPRESS,
+                        help='restrict the entire grant to one transport')
     parser.add_argument('--port',type=int,action=Once,default=argparse.SUPPRESS,help='limit LAN TCP/UDP destination port')
     parser.add_argument('--ttl',type=int,action=Once,default=argparse.SUPPRESS,help='maximum job lifetime in seconds')
     parser.add_argument('-l','--local',metavar='IPv4',action=Once,default=argparse.SUPPRESS)
     parser.add_argument('--display',action=Once,default=argparse.SUPPRESS,help='wayland-N for the desktop user')
     parser.add_argument('cmd',nargs=argparse.REMAINDER)
     a=parser.parse_args()
-    for key,value in dict(ttl=600,display='wayland-0',local=None,port=None).items():
+    for key,value in dict(ttl=600,display='wayland-0',local=None,port=None,protocol=None).items():
         vars(a).setdefault(key,value)
     for fd in (0,1,2):
         os.fstat(fd)
@@ -680,7 +706,7 @@ def main():
         a.cmd.pop(0)
     admin=any((a.probe,a.reap,a.boot,a.trial,a.lock,a.unlock,a.status,a.preview is not None,a.expire is not None,a.sign is not None))
     require(not (admin and (a.cmd or a.boxed or a.root or a.local is not None or a.only or a.port is not None
-                           or a.ttl!=600 or a.display!='wayland-0')),
+                           or a.protocol is not None or a.ttl!=600 or a.display!='wayland-0')),
             'never combine administrative modes and program requests')
     if a.sign is not None:
         return sign(a.sign)
@@ -735,16 +761,19 @@ def main():
     require(10<=a.ttl<=7200,'--ttl range: 10..7200 seconds')
     require(re.fullmatch(r'wayland-[0-9]{1,3}',a.display),'invalid Wayland name')
     ip=local_ip(a.local,cfg)
-    permit('an'+'0'*24,ip,a.only,a.port,a.ttl)
+    permit('an'+'0'*24,ip,a.only,a.port,a.ttl,a.protocol)
     remaining(state,a.ttl)
     argv=resolve(a.cmd,a.boxed,a.root)
     sha256=executable_hash(argv[0])
-    approve(dict(argv=argv,root=a.root,owner=owner.pw_name,lan=ip,lan_port=a.port,
+    details=dict(argv=argv,root=a.root,owner=owner.pw_name,lan=ip,lan_port=a.port,
                  uid=0 if a.root else owner.pw_uid,executable_sha256=sha256,generation=state['token'],
                  internet=not a.only,seconds=a.ttl,display=a.display,network=cfg,
-                 guard=state['digest'],trial=state['trial']))
+                 guard=state['digest'],trial=state['trial'])
+    if a.protocol is not None:
+        details['protocol']=a.protocol
+    approve(details)
     require(read_config()==(cfg,owner),'configuration or owner changed')
-    return launch(cfg,owner,argv,ip,a.only,a.port,a.ttl,a.root,a.display,state['token'],sha256)
+    return launch(cfg,owner,argv,ip,a.only,a.port,a.ttl,a.root,a.display,state['token'],sha256,a.protocol)
 
 if __name__=='__main__':
     try:
