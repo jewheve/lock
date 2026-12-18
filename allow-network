@@ -566,6 +566,37 @@ def executable_hash(path):
             h.update(block)
     return h.hexdigest()
 
+def populated(cg,fd):
+    # nft resolves the service path to a cgroup ID. The same path can be
+    # recreated with a different identity while the transaction is in flight.
+    events=os.open('cgroup.events',os.O_RDONLY|os.O_NOFOLLOW,dir_fd=fd)
+    with os.fdopen(events,'rb') as stream:
+        values=[line.strip() for line in stream if line.startswith(b'populated ')]
+    require(values in ([b'populated 0'],[b'populated 1']),'invalid cgroup.events')
+    require(os.path.samestat(os.fstat(fd),cg.lstat()),'service cgroup replaced')
+    return values==[b'populated 1']
+
+@contextmanager
+def service_group(cg,process):
+    fd=None
+    try:
+        for _ in range(160):
+            require(process.poll() is None,'systemd stopped before grant')
+            if fd is None:
+                try:
+                    fd=os.open(cg,os.O_PATH|os.O_DIRECTORY|os.O_NOFOLLOW)
+                except FileNotFoundError:
+                    time.sleep(.05)
+                    continue
+            if populated(cg,fd):
+                yield fd
+                return
+            time.sleep(.05)
+        raise ValueError('service cgroup did not become populated')
+    finally:
+        if fd is not None:
+            os.close(fd)
+
 # The target does not start until the parent has atomically installed, checked
 # and acknowledged its own cgroup rules. Arguments travel as a single base64
 # payload. The fixed runner checks the unit, user and gate before execve.
@@ -589,6 +620,8 @@ with open(args[0],'rb') as f:
         h.update(block)
 if h.hexdigest()!=data['executable_sha256']:
     sys.exit('approved launcher or executable changed')
+if not os.getuid()==os.geteuid()==data['uid'] or cg not in open('/proc/self/cgroup').read().splitlines():
+    sys.exit('execution identity or cgroup changed')
 os.chdir(data['home'])
 env={'HOME':data['home'],'PATH':'/usr/local/bin:/usr/bin:/usr/sbin','LANG':'C.UTF-8',
      'USER':data['user'],'LOGNAME':data['user']}
@@ -626,18 +659,11 @@ def launch(cfg,account,args,ip,only,port,seconds,root,display,token,sha256,proto
     active=False
     try:
         p=sp.Popen(runner,cwd='/',env=ENV)
-        for _ in range(160):
-            if p.poll() is not None:
-                raise ValueError('systemd stopped before grant')
-            if cg.is_dir():
-                break
-            time.sleep(.05)
-        require(cg.is_dir(),'cgroup creation timeout')
-        with locked():
-            require(cg.is_dir() and p.poll() is None,'job ended during approval')
+        with service_group(cg,p) as fd, locked():
+            require(populated(cg,fd) and p.poll() is None,'job ended during approval')
             install(cfg,token,tag,ticket,seconds,protocol)
             active=True
-            require(cg.is_dir() and p.poll() is None,'job ended before gate opened')
+            require(populated(cg,fd) and p.poll() is None,'job ended before gate opened')
             gate.touch(exist_ok=False)
         return p.wait(timeout=seconds+30)
     finally:

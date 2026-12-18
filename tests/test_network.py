@@ -160,3 +160,78 @@ class PreviewTests(unittest.TestCase):
                 mock.patch.object(subprocess, 'Popen', side_effect=AssertionError):
             self.assertEqual(net['main'](), 0)
             self.assertIn('jump wan4', output.call_args.args[0])
+
+
+class ServiceGroupTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.cg = self.base / (TAG + '.service')
+        self.cg.mkdir()
+        self.events = self.cg / 'cgroup.events'
+        self.events.write_text('populated 1\nfrozen 0\n')
+        self.process = mock.Mock()
+        self.process.poll.return_value = None
+
+    def test_wait_for_population(self):
+        self.events.write_text('populated 0\n')
+        with mock.patch('time.sleep', side_effect=lambda _: self.events.write_text('populated 1\n')):
+            with net['service_group'](self.cg, self.process) as fd:
+                self.assertTrue(net['populated'](self.cg, fd))
+        self.assertEqual(self.process.poll.call_count, 2)
+
+    def test_reject_unknown_population(self):
+        for data in ('', 'populated 1\npopulated 0\n', 'populated 2\n'):
+            self.events.write_text(data)
+            with self.subTest(data), self.assertRaises(ValueError):
+                with net['service_group'](self.cg, self.process):
+                    self.fail('invalid cgroup accepted')
+
+    def simulate_job(self, install):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name='alice', pw_dir='/home/alice')
+        gate = self.base / TAG
+        self.process.wait.side_effect = lambda **kw: 0 if gate.exists() else 1
+        with mock.patch.dict(net, RUN=self.base, SLICE=self.base, locked=nullcontext,
+                             live=lambda *args: {'trial': False}, executable_hash=lambda _: 'hash',
+                             install=install, revoke=self.revoke, call=mock.Mock()), \
+                mock.patch('subprocess.Popen', return_value=self.process), \
+                mock.patch('secrets.token_hex', return_value=TAG[2:]):
+            return net['launch'](CONFIG, account, [net['BOX'], 'true'], '10.0.0.20',
+                                 True, 22, 30, False, 'wayland-0', TOKEN, 'hash', 'tcp')
+
+    def test_gate_opens_only_after_install(self):
+        self.revoke = mock.Mock()
+
+        def install(cfg, token, tag, ticket, seconds, protocol):
+            self.assertFalse((self.base / tag).exists())
+            self.assertEqual(protocol, 'tcp')
+            self.assertIn('tcp timeout 30s', ticket)
+            self.assertNotIn('udp timeout', ticket)
+
+        self.assertEqual(self.simulate_job(install), 0)
+        self.revoke.assert_called_once_with(TAG, TOKEN)
+        self.assertFalse((self.base / TAG).exists())
+
+    def test_replaced_or_empty_group_never_gets_gate(self):
+        self.revoke = mock.Mock()
+
+        def replace(*args):
+            self.cg.rename(self.base / 'old')
+            self.cg.mkdir()
+            self.events.write_text('populated 1\n')
+
+        def empty(*args):
+            self.events.write_text('populated 0\n')
+
+        for change in (replace, empty):
+            with self.subTest(change), mock.patch.object(Path, 'touch') as touch:
+                with self.assertRaises(ValueError):
+                    self.simulate_job(change)
+                touch.assert_not_called()
+                self.revoke.assert_called_once_with(TAG, TOKEN)
+                self.revoke.reset_mock()
+                self.assertFalse((self.base / (TAG + '.resolv')).exists())
