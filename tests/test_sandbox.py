@@ -1,6 +1,8 @@
 """Real unprivileged launches. Run on a Linux host with user namespaces."""
+import os
 from pathlib import Path
 import resource
+import runpy
 import signal
 import subprocess
 import unittest
@@ -18,6 +20,24 @@ class SandboxTests(unittest.TestCase):
         result = launch('--check')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b'OK subprocess', result.stdout)
+        self.assertIn(b'OK CLI filter marker', result.stdout)
+
+    def test_wrong_mode_filter_stops_before_exec(self):
+        box = runpy.run_path(str(SANDBOX))
+        argv, fds = box['build'](['/usr/bin/echo', 'unexpected'], [])
+        try:
+            gui_filter = box['seccomp'](True)
+            fds.append(gui_filter)
+            argv[argv.index('--seccomp') + 1] = str(gui_filter)
+            result = subprocess.run(argv, pass_fds=fds, stdin=subprocess.DEVNULL,
+                                    cwd='/', env={'LANG': 'C'}, capture_output=True,
+                                    preexec_fn=box['prepare_child'], timeout=10)
+        finally:
+            for fd in fds:
+                os.close(fd)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'incomplete confinement', result.stderr)
+        self.assertEqual(result.stdout, b'')
 
     def test_tighter_inherited_limit(self):
         def tighten():

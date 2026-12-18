@@ -37,7 +37,7 @@ Never retry an incompatible browser with its internal sandbox disabled."""
 # Check the actual execution environment before passing control to the app.
 # Never rely on assert (it is removable with python -O).
 CHECK_BOOT = r"""
-import ctypes as C, os, stat, sys
+import ctypes as C, errno, os, stat, sys
 def require(condition):
     if not condition:
         sys.exit("sandbox: incomplete confinement, refusing exec")
@@ -47,6 +47,10 @@ l=C.CDLL(None,use_errno=True)
 require(os.getuid()==os.geteuid()==expected_uid!=0 and os.getgid()==os.getegid()==expected_gid!=0)
 require(os.getpid()==2 and os.getppid()==1 and os.getcwd()=='/home/box')
 require(l.prctl(39,0,0,0,0)==1 and l.prctl(21,0,0,0,0)==2)
+# The host may already be filtering syscalls. Require this mode's specific
+# denial as well as the kernel's generic "filter active" indicator.
+require(l.prctl(0x4c4f434b,0,0,0,0)==-1 and
+        C.get_errno()==(errno.ENODATA if gui else errno.ENOMSG))
 hdr=(C.c_uint32*2)(0x20080522,0)
 caps=(C.c_uint32*6)()
 require(l.capget(hdr,caps)==0 and not any(caps))
@@ -63,7 +67,7 @@ require(os.fstat(0).st_rdev==os.stat('/dev/null').st_rdev and stat.S_ISCHR(os.fs
 # Query the actual Unix socket policy in CLI mode, even on hosts where
 # another inherited seccomp filter already exists.
 if not gui:
-    import errno, socket
+    import socket
     try:
         socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
     except OSError as exc:
@@ -147,6 +151,9 @@ def seccomp(gui):
             rule(name, required=False)
         # clone3 passes flags by pointer. ENOSYS lets glibc use filtered clone.
         rule('clone3', action=0x50000 | errno.ENOSYS)
+        # Reserved by this launcher as a negative probe. Never execute it.
+        rule('prctl',Compare(0,4,0x4c4f434b,0),
+             action=0x50000 | (errno.ENODATA if gui else errno.ENOMSG))
         def socket_rule(name, family, kind, protocol):
             nr=resolve(name.encode('ascii'))
             filters=(Compare*3)(Compare(0,4,family,0),Compare(1,7,15,kind),Compare(2,4,protocol,0))
@@ -491,6 +498,7 @@ test(not any(os.path.exists(p) for p in ('/sys','/proc','/root','/var/run','/etc
 test(not any(v in os.environ for v in ('SSH_AUTH_SOCK','DBUS_SESSION_BUS_ADDRESS','DISPLAY','WAYLAND_DISPLAY','SANDBOX_CANARY')),'environment')
 lib=ctypes.CDLL(None,use_errno=True)
 test(lib.prctl(39,0,0,0,0)==1 and lib.prctl(21,0,0,0,0)==2,'no-new-privileges and seccomp')
+test(lib.prctl(0x4c4f434b,0,0,0,0)==-1 and ctypes.get_errno()==errno.ENOMSG,'CLI filter marker')
 test(lib.unshare(0x10000000)==-1 and ctypes.get_errno()==errno.EPERM,'nested namespaces refused')
 test(os.getppid()==1 and os.getpid()==2,'private PID namespace')
 buf = (ctypes.c_uint32*2)(0x20080522,0)
