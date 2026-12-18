@@ -235,3 +235,107 @@ class ServiceGroupTests(unittest.TestCase):
                 self.revoke.assert_called_once_with(TAG, TOKEN)
                 self.revoke.reset_mock()
                 self.assertFalse((self.base / (TAG + '.resolv')).exists())
+
+
+class RecoveryTests(unittest.TestCase):
+    """Exercise the real state file and replace only host-specific checks and nft."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.fixed = [{'table': dict(name=net['TABLE'], family='inet', handle=5)},
+                      {'chain': dict(name='own' + TOKEN)}]
+        self.state = dict(version=3, token=TOKEN, handle=5, config=CONFIG, trial=False,
+                          digest=net['fingerprint'](self.fixed), grants={})
+        self.rules = []
+        self.nft = mock.Mock(side_effect=self.transaction)
+        patch = mock.patch.dict(net, RUN=self.base, SLICE=self.base, rootfile=mock.Mock(),
+                                table=lambda: self.fixed + self.rules, nft=self.nft)
+        patch.start()
+        self.addCleanup(patch.stop)
+        net['save'](self.state)
+
+    def transaction(self, script):
+        if script.startswith('add set'):
+            self.assertEqual(net['load']()['pending'], TAG)
+            self.rules = grant(6)
+        else:
+            self.assertEqual(script, 'delete rule inet owner_egress tickets handle 23\n'
+                             f'delete set inet owner_egress {TAG}\n')
+            self.rules = []
+
+    def install(self):
+        ticket = net['permit'](TAG, '10.0.0.20', True, 22, 30, 'tcp')
+        net['install'](CONFIG, TOKEN, TAG, ticket, 30, 'tcp')
+
+    def test_normal_transaction(self):
+        self.install()
+        self.assertNotIn('pending', net['load']())
+        self.assertIn(TAG, net['live'](CONFIG)['grants'])
+        net['revoke'](TAG, TOKEN)
+        self.assertEqual(net['load'](), self.state)
+
+    def test_timeout_after_kernel_commit(self):
+        def timeout(script):
+            self.transaction(script)
+            if script.startswith('add set'):
+                raise subprocess.TimeoutExpired('nft', 15)
+
+        self.nft.side_effect = timeout
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.install()
+        self.assertEqual(net['load'](), self.state)
+        self.assertFalse(self.rules)
+
+    def test_failed_registration_uses_last_saved_state(self):
+        save = net['save']
+
+        def fail_registration(state):
+            if state['grants']:
+                raise OSError('simulated write failure')
+            save(state)
+
+        with mock.patch.dict(net, save=fail_registration), self.assertRaises(OSError):
+            self.install()
+        self.assertEqual(net['load'](), self.state)
+        self.assertFalse(self.rules)
+
+    def test_interrupted_install_blocks_new_work_until_reaped(self):
+        net['save'](dict(self.state, pending=TAG))
+        self.rules = grant(6, expires=0)
+        group = self.base / (TAG + '.service')
+        group.mkdir()
+        with self.assertRaises(ValueError):
+            net['live'](CONFIG)
+        with self.assertRaises(ValueError):
+            net['reap']()
+        self.nft.assert_not_called()
+        group.rmdir()
+        net['reap']()
+        self.assertEqual(net['load'](), self.state)
+        self.assertFalse(self.rules)
+
+    def test_interrupted_delete_is_idempotent(self):
+        self.install()
+        self.rules = []
+        self.nft.reset_mock()
+        net['reap']()
+        net['reap']()
+        self.nft.assert_not_called()
+        self.assertEqual(net['load'](), self.state)
+
+    def test_unregistered_grant_is_never_removed(self):
+        self.rules = grant(6)
+        with self.assertRaises(ValueError):
+            net['reap']()
+        self.nft.assert_not_called()
+
+    def test_replaced_table_is_never_modified(self):
+        net['save'](dict(self.state, pending=TAG))
+        self.rules = grant(6)
+        self.fixed[0]['table']['handle'] += 1
+        with self.assertRaises(ValueError):
+            net['reap']()
+        self.nft.assert_not_called()
+        self.assertIn('pending', net['load']())

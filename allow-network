@@ -271,6 +271,7 @@ def live(cfg,token=None):
     state=load()
     require(state['config']==cfg and (token is None or token==state['token']),
             'configuration or guard generation changed')
+    require('pending' not in state,'incomplete grant transaction; inspect and run --reap')
     inspect(state,table())
     return state
 
@@ -287,7 +288,7 @@ def disarm(expire=None):
         if not state['trial'] or expire!=state['token']:
             return
     else:
-        require(not state['grants'],'stop active grants first')
+        require(not state['grants'] and 'pending' not in state,'stop and reap outstanding grants first')
     delete_owned(state)
     print('Removed the verified guard table')
 
@@ -300,11 +301,15 @@ def revoke(tag,token,verify=True):
     owned(state,rows)
     fixed,groups=split_rows(rows)
     require(fixed==state['digest'],'base table changed during cleanup')
-    group=groups[tag]
-    handles=[x['rule']['handle'] for x in group if 'rule' in x]
-    require(handles==state['grants'][tag]['handles'],'unexpected grant handles')
-    nft(''.join(f'delete rule inet {TABLE} tickets handle {int(h)}\n' for h in handles)
-        +f'delete set inet {TABLE} {tag}\n')
+    if tag in groups:
+        handles=[x['rule']['handle'] for x in groups[tag] if 'rule' in x]
+        require(handles==state['grants'][tag]['handles'],'unexpected grant handles')
+        nft(''.join(f'delete rule inet {TABLE} tickets handle {int(h)}\n' for h in handles)
+            +f'delete set inet {TABLE} {tag}\n')
+    else:
+        # Only --reap has verified that the service is already gone. The
+        # previous client may have died after nft committed the deletion.
+        require(not verify,'registered grant missing during cleanup')
     del state['grants'][tag]
     save(state)
     if verify:
@@ -317,14 +322,22 @@ def reap():
     owned(state,table())
     system=SLICE
     system.stat()
-    for tag in list(state['grants']):
+    tags=list(state['grants'])
+    if 'pending' in state:
+        tags.insert(0,state['pending'])
+    for tag in tags:
         require(re.fullmatch('an[0-9a-f]{24}',tag),'invalid service tag')
         try:
-            (system/(tag+'.service')).stat()
+            (system/(tag+'.service')).lstat()
         except FileNotFoundError:
-            revoke(tag,state['token'],verify=False)
+            if tag==state.get('pending'):
+                rollback_pending(state,tag)
+            else:
+                revoke(tag,state['token'],verify=False)
             for suffix in ('','.resolv'):
                 (RUN/(tag+suffix)).unlink(missing_ok=True)
+        else:
+            require(tag!=state.get('pending'),'pending service still exists; retry --reap after exit')
     inspect(load(),table())
 
 def remaining(state,seconds):
@@ -336,17 +349,24 @@ def install(cfg,token,tag,ticket,seconds,protocol=None):
     state=live(cfg,token)
     remaining(state,seconds)
     require(tag not in state['grants'],'duplicate tag')
-    nft(ticket)
-    # No gate exists yet. Any read-back error prevents application exec.
+    # Persist the unique tag before submitting to nft. A timeout or client
+    # crash can leave the kernel transaction committed without a reply.
+    state['pending']=tag
+    save(state)
     try:
+        nft(ticket)
         groups=inspect(state,table(),adding=tag)
         entry=describe(groups[tag],ticket.count('add rule'),seconds,protocol)
         state['grants'][tag]=entry
+        del state['pending']
         save(state)
         live(cfg,token)
     except BaseException:
         # A failed read-back must not broaden permissions. If we cannot
         # identify what was committed, leave the timed, gated rule inert.
+        # A failed atomic save can leave the on-disk state one step behind.
+        state=load()
+        require(state['token']==token,'guard changed during grant rollback')
         if tag in state['grants']:
             revoke(tag,token)
         else:
@@ -357,7 +377,8 @@ def rollback_pending(state,tag):
     rows=table()
     owned(state,rows)
     fixed,groups=split_rows(rows)
-    require(fixed==state['digest'] and tag not in state['grants'],'unknown pending state')
+    require(fixed==state['digest'] and tag==state.get('pending') and
+            tag not in state['grants'],'unknown pending state')
     group=groups.get(tag,[])
     script=''.join(f'delete rule inet {TABLE} tickets handle {int(x["rule"]["handle"])}\n'
                    for x in group if 'rule' in x)
@@ -365,7 +386,12 @@ def rollback_pending(state,tag):
         script+=f'delete set inet {TABLE} {tag}\n'
     if script:
         nft(script)
-    inspect(state,table())
+    rows=table()
+    owned(state,rows)
+    fixed,groups=split_rows(rows)
+    require(fixed==state['digest'] and tag not in groups,'incomplete grant rollback')
+    del state['pending']
+    save(state)
 
 def preflight():
     require(Path('/run/systemd/system').is_dir() and
