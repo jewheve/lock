@@ -367,8 +367,10 @@ def construct(command, files, gui, bundle, exec_file, fds):
     return a,fds
 
 def limit(what, value):
-    _,hard = resource.getrlimit(what)
-    v = value if hard==resource.RLIM_INFINITY else min(value,hard)
+    # Preserve tighter limits from the caller, including a low soft limit
+    # paired with a higher (or unlimited) hard ceiling.
+    soft,hard = resource.getrlimit(what)
+    v = min(n for n in (value,soft,hard) if n != resource.RLIM_INFINITY)
     resource.setrlimit(what,(v,v))
 
 def prepare_child(gui=False):
