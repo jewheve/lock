@@ -5,6 +5,7 @@ import resource
 import runpy
 import signal
 import subprocess
+import tempfile
 import unittest
 
 
@@ -67,6 +68,93 @@ class SandboxTests(unittest.TestCase):
         ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, bytes(4))
+
+    def test_only_the_selected_file_is_readable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chosen = Path(tmp) / 'chosen'
+            chosen.write_bytes(b'read only\n')
+            (Path(tmp) / 'sibling').write_bytes(b'not shared')
+            result = launch('--file', chosen, 'sh', '-ec', '''
+                test ! -e "$1"
+                test ! -e /in/sibling
+                test ! -w /in/chosen
+                test "$(stat -c %a /in/chosen)" = 400
+                cat /in/chosen
+            ''', 'sh', tmp)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, chosen.read_bytes())
+
+    def test_unsafe_snapshots_stop_before_exec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            source = base / 'plain'
+            source.write_text('data')
+            (base / 'link').symlink_to(source)
+            (base / 'alias').symlink_to(base, target_is_directory=True)
+            os.mkfifo(base / 'fifo')
+            for args in [('--file', base / 'link'), ('--file', base / 'alias/plain'),
+                         ('--file', base / 'fifo'), ('--file', source, '--file', source),
+                         ('--file', '/proc/version')]:
+                with self.subTest(args):
+                    result = launch(*args, 'echo', 'unexpected')
+                    self.assertEqual(result.returncode, 125, result.stderr)
+                    self.assertEqual(result.stdout, b'')
+
+    def test_executable_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / 'test-command'
+            program.write_text('#!/bin/sh\nprintf "%s" "$1"\n')
+            program.chmod(0o600)
+            self.assertEqual(launch('--exec-file', program).returncode, 125)
+            if os.statvfs(tmp).f_flag & os.ST_NOEXEC:
+                program.chmod(0o700)
+                self.assertEqual(launch('--exec-file', program).returncode, 125)
+                return
+            program.chmod(0o700)
+            result = launch('--exec-file', program, 'literal $value')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b'literal $value')
+
+    def test_host_input_and_extra_descriptors_are_not_forwarded(self):
+        with tempfile.TemporaryFile() as extra:
+            result = launch('python3', '-IS', '-c', '''
+import errno, os
+assert os.read(0, 1) == b''
+for fd in range(3, 256):
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        raise SystemExit('unexpected descriptor: ' + str(fd))
+''', pass_fds=(extra.fileno(),), input=b'not shared')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_raw_redirected_output(self):
+        result = launch('python3', '-IS', '-c', r'import os; os.write(1,b"\x1b[2J\x00\xff")')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b'\x1b[2J\x00\xff')
+
+    def test_terminal_output_escapes_control_sequences(self):
+        master, slave = os.openpty()
+        try:
+            result = subprocess.run(
+                [SANDBOX, 'python3', '-IS', '-c', r'import os; os.write(1,b"\x1b[2J\x00\xff")'],
+                stdout=slave, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            os.set_blocking(master, False)
+            self.assertEqual(os.read(master, 128), br'\x1b[2J\x00\xff')
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    def test_output_budget(self):
+        result = subprocess.run(
+            [SANDBOX, 'python3', '-IS', '-c',
+             'import os; os.write(1, bytes(16*1024*1024+1))'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual(result.returncode, 125, result.stderr)
+        self.assertIn(b'output limit reached', result.stderr)
 
     def test_deadline_with_full_output_pipe_and_blocked_alarm(self):
         def block_alarm():
