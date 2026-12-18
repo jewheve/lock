@@ -1,6 +1,10 @@
 # lock
 
-Two standalone Python commands for Linux. Both are experimental.
+Two experimental Python commands for Linux. Use them independently or together, inside a virtual machine (VM) or directly on Linux without a VM.
+
+**Both tools complement VM isolation. Neither replaces a VM.** Inside a VM, they restrict workloads within the guest. The guest's network guard applies to that guest alone. On a standalone system, workloads share the local kernel and the guard applies to that system.
+
+See the [proposed system architecture](ARCHITECTURE.md) for the deployment models, boot policy and temporary network grants. The diagrams describe planned changes. The commands below describe the current implementation.
 
 | Command | What it controls | What still needs your attention |
 | --- | --- | --- |
@@ -8,7 +12,7 @@ Two standalone Python commands for Linux. Both are experimental.
 | `allow-network` | Grants an approved systemd job temporary IPv4 access under a separately activated, machine-wide nftables policy. | Programs run with the owner's normal file access unless you explicitly add `sandbox`. |
 | `allow-network … sandbox …` | Applies both controls. The network grant covers the job and its descendants. | The job can send any readable data to permitted destinations. |
 
-**Use a disposable VM with a local Linux virtual console for the network guard.** Its default policy drops SSH, DHCP, IP loopback, IPv6 and forwarded traffic. It can disconnect existing sessions. Keep it off remote management and virtualization hosts. A rollback timer can fail.
+**For live tests of the experimental network guard, use a disposable VM with a local Linux virtual console.** Its default policy drops SSH, DHCP, IP loopback, IPv6 and forwarded traffic. It can disconnect existing sessions. Keep it off remote management and virtualization hosts. A rollback timer can fail.
 
 ## Try the sandbox
 
