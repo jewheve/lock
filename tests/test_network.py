@@ -2,6 +2,7 @@
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -117,3 +118,45 @@ class TransportTests(unittest.TestCase):
         for changed in (grant(17), grant(6, 17), grant(6, expires=0)):
             with self.assertRaises(ValueError):
                 net['inspect'](state, fixed + changed)
+
+
+class PreviewTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config = Path(directory.name) / 'host.json'
+        self.config.write_bytes(net['pack'](CONFIG))
+
+    def preview(self, *args):
+        return subprocess.run([PROGRAM, '--preview', self.config, *args],
+                              text=True, capture_output=True, timeout=5)
+
+    def test_baseline_only(self):
+        result = self.preview()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, net['baseline'](CONFIG))
+
+    def test_lan_preview(self):
+        result = self.preview('-l', '10.0.0.20', '--only', '--port', '22',
+                              '--protocol', 'tcp', '--ttl', '20')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('tcp timeout 20s', result.stdout)
+        self.assertIn('ip daddr 10.0.0.20 th dport 22 accept', result.stdout)
+        self.assertNotIn('udp timeout', result.stdout)
+        self.assertNotIn('jump wan4', result.stdout)
+
+    def test_preview_rejects_ambiguous_requests_before_output(self):
+        for args in [('--only',), ('--port', '22'), ('--ttl', '9'), ('--root',),
+                     ('-l', '10.0.0.255'), ('-l', '10.1.0.20'), ('--display', 'wayland-0'),
+                     ('--protocol', 'udp', '--protocol', 'tcp'), ('echo', 'hello')]:
+            with self.subTest(args):
+                result = self.preview(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+
+    def test_preview_cannot_launch_a_subprocess(self):
+        argv = ['allow-network', '--preview', str(self.config), '--ttl', '600']
+        with mock.patch.object(sys, 'argv', argv), mock.patch('builtins.print') as output, \
+                mock.patch.object(subprocess, 'Popen', side_effect=AssertionError):
+            self.assertEqual(net['main'](), 0)
+            self.assertIn('jump wan4', output.call_args.args[0])

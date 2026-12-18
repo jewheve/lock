@@ -40,6 +40,7 @@ DENY = tuple(map(ipaddress.ip_network, """
 224.0.0.0/4 240.0.0.0/4
 """.split()))
 HELP="""Run --preview first. The separate, machine-wide guard must be active.
+  allow-network --preview host.json -l 10.0.0.20 --only --protocol tcp --port 22
   allow-network curl https://example.org
   allow-network -l 10.0.0.20 --only --protocol tcp --port 22 sandbox ssh ...
   allow-network --root dnf makecache
@@ -681,7 +682,7 @@ def main():
                   formatter_class=argparse.RawDescriptionHelpFormatter,epilog=HELP)
     modes=parser.add_mutually_exclusive_group()
     modes.add_argument('--preview',nargs='?',metavar='CONFIG',const=str(CFG/'host.json'),
-                       help='print base policy without touching the firewall')
+                       help='print base policy and optional grant without touching the firewall')
     for mode in ('trial','lock','unlock','status','probe','reap'):
         modes.add_argument('--'+mode,action='store_true')
     modes.add_argument('--boot',action='store_true',help=argparse.SUPPRESS)
@@ -698,23 +699,31 @@ def main():
     parser.add_argument('--display',action=Once,default=argparse.SUPPRESS,help='wayland-N for the desktop user')
     parser.add_argument('cmd',nargs=argparse.REMAINDER)
     a=parser.parse_args()
+    grant_options=a.only or any(k in vars(a) for k in ('local','port','protocol','ttl'))
+    execution_options=a.boxed or a.root or 'display' in vars(a)
     for key,value in dict(ttl=600,display='wayland-0',local=None,port=None,protocol=None).items():
         vars(a).setdefault(key,value)
     for fd in (0,1,2):
         os.fstat(fd)
     if a.cmd[:1]==['--']:
         a.cmd.pop(0)
-    admin=any((a.probe,a.reap,a.boot,a.trial,a.lock,a.unlock,a.status,a.preview is not None,a.expire is not None,a.sign is not None))
-    require(not (admin and (a.cmd or a.boxed or a.root or a.local is not None or a.only or a.port is not None
-                           or a.protocol is not None or a.ttl!=600 or a.display!='wayland-0')),
+    if a.preview is not None:
+        require(not (a.cmd or execution_options),'preview takes network options only')
+        cfg=validate(json.loads(Path(a.preview).read_text()))
+        script=baseline(cfg)
+        if grant_options:
+            ip=local_ip(a.local,cfg)
+            script+='# Preview only. The service name below is a placeholder.\n'
+            script+=permit('an'+'0'*24,ip,a.only,a.port,a.ttl,a.protocol)
+        print(script,end='')
+        return 0
+    admin=any((a.probe,a.reap,a.boot,a.trial,a.lock,a.unlock,a.status,a.expire is not None,a.sign is not None))
+    require(not (admin and (a.cmd or execution_options or grant_options)),
             'never combine administrative modes and program requests')
     if a.sign is not None:
         return sign(a.sign)
     if not admin:
         require(a.cmd,'specify a command; see --help')
-    if a.preview is not None:
-        print(baseline(validate(json.loads(Path(a.preview).read_text()))))
-        return 0
     if os.geteuid()!=0:
         require(not admin,'run administrative modes explicitly as root')
         rootfile(BIN)
