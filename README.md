@@ -1,6 +1,6 @@
 # lock
 
-Two experimental Linux tools for running a program with less access. Use either one on its own, or run `allow-network … sandbox …` to combine them.
+Two [independent Linux tools](ARCHITECTURE.md#independent-tools) for running a program with less access. Both are experimental. Use either one on its own, or run `allow-network … sandbox …` to combine them.
 
 | Tool | What it does | What to watch for |
 | --- | --- | --- |
@@ -8,7 +8,9 @@ Two experimental Linux tools for running a program with less access. Use either 
 | [`allow-network`](#preview-a-network-grant-without-privileges) | Gives one systemd job temporary IPv4 access while a separately activated nftables guard blocks other traffic by default. | The guard affects the whole network namespace. The job keeps the account's usual file access unless you add `sandbox`. |
 | `allow-network … sandbox …` | Runs the sandbox inside the approved job. | The program can send anything it can read to a permitted destination. |
 
-**The network guard still trusts host administrators.** It denies IP traffic by default while active, but root can remove its rules. We adopted [Goal 2](ARCHITECTURE.md#network-threat-model) to block unauthorized rule changes and require a grant even for root. Preventing every deliberate bypass by host root remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
+**The network guard still trusts host administrators.** It denies IP traffic by default while active, but root can remove its rules. We adopted [Goal 2](ARCHITECTURE.md#network-threat-model) to block unauthorized rule changes and require a grant for Internet or LAN access even for root. Preventing every deliberate bypass by host root remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
+
+**Planned [loopback policy](ARCHITECTURE.md#loopback-policy).** The guard will allow host loopback by default. A sandboxed job will have private loopback and will need explicit permission to reach host loopback, even with Internet or LAN access. Today the active guard blocks loopback, and the standalone sandbox shares the host network.
 
 Both tools rely on the local kernel. Inside a VM their controls apply to the guest. If you cannot trust the guest, enforce network restrictions outside it as well.
 
@@ -72,7 +74,7 @@ The first command prints the default policy. The second adds a 20-second grant f
 
 - Set up one static IPv4 uplink. Adapt `host.json` to a non-root owner, the interface name, a private gateway, all local prefixes and a public IPv4 resolver. Run both previews again. Verify that a test HTTP listener you control on a second machine is reachable before you activate the guard. This example uses `10.0.0.20:8080`.
 - The VM needs systemd 255 or newer, unified cgroup v2, nftables with socket cgroup matching, and OpenSSH with `ssh-keygen -Y` support. The combined example also needs the [sandbox dependencies](#try-the-sandbox) and `curl`.
-- Install both scripts as root-owned executables in `/usr/local/bin`. Put the configuration in `/etc/allow-network/host.json` and one dedicated OpenSSH public key in `/etc/allow-network/owner.pub`. Use root-owned paths without group or world write permissions. Never make the scripts setuid or give them unrestricted privilege escalation rules.
+- Install `allow-network` as a root-owned executable in `/usr/local/bin`. For the combined example, install `sandbox` there too. Put the configuration in `/etc/allow-network/host.json` and one dedicated OpenSSH public key in `/etc/allow-network/owner.pub`. Use root-owned paths without group or world write permissions. Never make the scripts setuid or give them unrestricted privilege escalation rules.
 - Keep the Ed25519 private key on a separate trusted signer with the same revision of `allow-network`. Check both clocks and prepare a way to transfer the request and signature while the VM has no IP access. Hardware keys require support for `touch-required` and `verify-required`. A parser check cannot verify the physical authenticator.
 
 ### Run a short trial

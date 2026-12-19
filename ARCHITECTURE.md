@@ -1,6 +1,26 @@
 # How lock controls a job
 
-[`sandbox`](sandbox) limits local access. [`allow-network`](allow-network) controls temporary network access. You can use them independently or [run the sandbox inside an approved job](README.md#network-lab-procedure).
+## Independent tools
+
+**Decision.** Each tool must be installable and usable on its own. Users can also [run the sandbox inside an approved job](README.md#network-lab-procedure).
+
+- [`sandbox`](sandbox) confines one program and its children. Under the adopted design, each job starts without Internet or LAN access. The user can opt into either or both for that job without changing the host firewall.
+- [`allow-network`](allow-network) controls the host's network policy, including programs launched outside the sandbox. While the guard is active, Internet and LAN access require a temporary grant. A grant specifies the destination scope, transport, optional LAN port and duration.
+
+**When combined, both policies must permit a connection.** For example, a LAN-only sandbox with an Internet-only grant gets neither. If the sandbox detects an active guard and a missing grant, it should direct the user to `allow-network`. Detection is only a hint. It must never authorize traffic, widen a request or silently invoke the other tool.
+
+## Loopback policy
+
+**Decision adopted, implementation pending.** Keep host services usable while the guard is active. Require a separate, explicit choice before a sandboxed job can reach them over host loopback.
+
+| Context | Intended default |
+| --- | --- |
+| Outside `sandbox`, guard active | The guard allows host loopback (`lo`) without a grant for ordinary users and root alike. |
+| Inside `sandbox`, with or without the guard | The job can use its own private loopback. Access to host loopback requires an explicit exception for that job. |
+
+Internet and LAN permissions never imply host loopback access. A loopback exception alone grants neither Internet nor LAN access. This keeps local applications working, but an untrusted program outside the sandbox may also reach a host service that forwards requests. Such services should check which clients may use them.
+
+**Current behavior differs.** The guard currently drops IP loopback traffic. The standalone sandbox shares the host network namespace and can reach local listeners when the host firewall permits it.
 
 ## Sandbox threat model
 
@@ -16,9 +36,9 @@ The launcher rejects root. Before starting the program, it checks that the user 
 
 Assume an attacker can run code as host root (UID 0 in the initial user namespace). The owner controls a separate signing key.
 
-**Goal 1 — Prevent deliberate bypass by host root (future research).** Even an attacker who knows the design must be unable to send traffic outside an approved grant, directly or through another process. A local design assumes a trusted kernel and must protect its enforcement and boot paths.
+**Goal 1 — Prevent deliberate bypass by host root (future research).** Even an attacker who knows the design must be unable to send Internet or LAN traffic outside an approved grant, directly or through another process. A local design assumes a trusted kernel and must protect its enforcement and boot paths.
 
-**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** While the guard is active, even a root job must obtain a temporary grant through `allow-network`. An unauthorized attempt to edit the rules, flush the firewall or turn off the guard must fail. A determined root attacker may still find an indirect way around the policy.
+**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** While the guard is active, even a root job must obtain a temporary grant through `allow-network` for Internet or LAN access. An unauthorized attempt to edit the rules, flush the firewall or turn off the guard must fail. A determined root attacker may still find an indirect way around the policy.
 
 We chose Goal 2 because we expect it to address a large share of likely attacks at a lower cost to build and maintain than Goal 1. This is a judgment about the scenarios below. We haven't measured attack coverage.
 
@@ -115,13 +135,16 @@ Both locks protect the loaded security policy. Neither locks nftables automatica
 
 ## Acceptance tests
 
-Use a [disposable VM with console recovery](README.md#network-lab-procedure). Confirm the test endpoints work before activation and observe traffic outside the guest. These are expected outcomes. The automated suite does not verify live firewall behavior.
+Use a [disposable VM with console recovery](README.md#network-lab-procedure). Confirm the test endpoints work before activation. Observe external traffic outside the guest and check loopback at listeners inside each network namespace. These are expected outcomes. The automated suite does not verify live firewall behavior.
 
 | Stage | Pass condition |
 | --- | --- |
 | Current guard, no grant | Ordinary and root jobs cannot reach the test listener over the guarded IP path. |
 | Current guard, LAN-only grant | Only the approved job reaches TCP port 8080 on the test host. Another job under the same UID, a second port, UDP and a public IPv4 endpoint remain blocked. |
 | Current guard, expiry | Outgoing packets stop matching after expiry, including those on an established connection. Test with the guard still installed. Trial rollback removes the entire guard. |
+| Independent operation, planned | Each tool works with the other absent. When combined, a LAN-only sandbox and an Internet-only grant permit no off-host connection. |
+| Host loopback, planned | With the guard active and no grants, ordinary and root jobs outside the sandbox can reach host loopback listeners. Internet and LAN traffic stays blocked. |
+| Sandbox loopback, planned | The job reaches its private listener. Host listeners on `127.0.0.1` and `::1` remain inaccessible until explicitly allowed, even with Internet or LAN access. Repeat with the guard on and off. |
 | Goal 2, planned | An unauthorized root attempt to edit or disable the guard fails. The rules remain intact, the listener sees no traffic, and a subsequent approved grant still works. Authorized recovery succeeds. |
 | Relay proposal | Replays and cross-job reuse fail. An open stream stops on withdrawal, expiry, relay failure or link change. No traffic resumes under an old grant. |
 | Boot proposal | Staging, service restarts and resume leave policy unchanged. Invalid, missing or rolled-back policy keeps networking disabled. A valid boot starts without grants. |
