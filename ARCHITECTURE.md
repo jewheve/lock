@@ -1,29 +1,58 @@
 # How lock controls a job
 
-`sandbox` limits local access. `allow-network` grants temporary network access. Use them independently or [combine them](README.md#network-lab-procedure) as `allow-network … sandbox …`. **The TCP relay and verified boot policy are proposals.**
+[`sandbox`](sandbox) limits local access. [`allow-network`](allow-network) controls temporary network access. You can use them independently or [run the sandbox inside an approved job](README.md#network-lab-procedure). The decision below concerns `allow-network` only.
+
+## Network threat model
+
+Assume an attacker can run code as host root (UID 0 in the initial user namespace). The owner controls a separate signing key.
+
+**Goal 1 — Prevent deliberate bypass by host root (future research).** Even an attacker who knows the design must be unable to send traffic outside an approved grant, directly or through another process. A local design assumes a trusted kernel and must protect its enforcement and boot paths.
+
+**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** While the guard is active, even a root job must obtain a temporary grant through `allow-network`. An unauthorized attempt to edit the rules, flush the firewall or turn off the guard must fail. A determined root attacker may still find an indirect way around the policy.
+
+We chose Goal 2 because we expect it to address a large share of likely attacks at a lower cost to build and maintain than Goal 1. This is a judgment about the scenarios below. We haven't measured attack coverage.
+
+| Scenario | What Goal 2 should do |
+| --- | --- |
+| A compromised program tries to call home, then gains root and retries. | Block both attempts unless the job has a grant. |
+| Malware arrives with instructions to turn off the firewall before connecting. | Reject the change and keep blocking traffic. The malware needs no live operator to try this. |
+| A job gains root while it already has a permitted connection. | Keep the same destination, protocol and lifetime limits. A change of UID alone does not revoke the grant. |
+| An attacker persuades a service to send traffic outside the job's grant. | This indirect path may still work under Goal 2. Goal 1 must prevent it. |
+
+Both goals limit where and when a job can communicate. A compromised job can still send malicious data over a permitted connection.
+
+If the kernel or the entire guest is untrusted, enforce restrictions independently on every network exit. A shared guest IP alone cannot identify individual jobs.
 
 ## Current boundaries
 
-| Command | What it controls | What remains accessible |
-| --- | --- | --- |
-| [`sandbox`](sandbox) | Bubblewrap isolates files and processes. Startup checks verify confinement and the selected seccomp filter. | The system's IP network, including loopback where permitted. GUI mode also exposes Wayland. |
-| [`allow-network`](allow-network) | A separately activated, system-wide nftables guard denies IP traffic by default. Timed rules allow IPv4 egress based on the socket's cgroup v2 membership. | The account's normal file access unless sandboxed. `--root` gives a package manager full administrative authority. |
+**Goal 2 is partly implemented.** The active guard denies IP traffic by default, but host administrators can still remove its rules. It also relies on the local kernel, systemd and routing.
 
-Both commands trust the local kernel and administrators, whether on standalone Linux or inside a VM. In a VM they control only the guest. If the guest is untrusted, enforce egress externally on every exit. Per-job enforcement needs independently identified channels. A shared guest IP cannot identify a job.
+| Control | What the current code enforces |
+| --- | --- |
+| Scope | `preflight()` requires the [network namespace](https://man7.org/linux/man-pages/man7/network_namespaces.7.html) of PID 1. The guard affects other jobs in that namespace too. Inside a VM it applies to the guest. |
+| Default policy | `baseline()` generates nftables rules that drop input, output and forwarded traffic by default. The input chain accepts established IPv4 TCP and UDP replies on the configured interface. |
+| Outbound traffic | `permit()` matches the [socket's cgroup](https://github.com/gregkh/linux/blob/v7.3.9/net/netfilter/nft_socket.c#L41-L55), transport and destination scope. Even established outgoing traffic must match a live grant. There is no UID 0 exemption. |
+| Administration | `approve()` verifies job requests. `--unlock` follows a separate path with a local root prompt and no owner signature. A firewall manager can remove the table independently of either path. |
 
 ### How a grant works
 
-The grant `-l 10.0.0.20 --only --protocol tcp --port 22` permits one LAN address and port. **Omit `--only` and the grant includes public IPv4 TCP on any port.**
+Consider the [LAN-only example](README.md#preview-a-network-grant-without-privileges) for TCP to `10.0.0.20:8080`. A grant belongs to the job's sockets, so another job under the same UID gets no grant of its own.
 
-1. **Approve.** The owner signs the command, identity, executable hash, network scope, lifetime and guard generation. For a sandboxed job the hash covers the launcher. It does not pin the files opened later.
-2. **Install before execution.** A runner waits in a transient systemd service. The launcher records a pending grant, installs timed rules and reads them back. It releases the runner only after rechecking that the [same cgroup](https://github.com/systemd/systemd/issues/22527) is populated.
-3. **Enforce and clean up.** Even established outbound traffic must match a live grant. Established replies have a separate input rule. The launcher removes the rules on exit. After interruption, `--reap` reconciles recorded grants once their cgroups disappear.
+1. **Approve.** The owner signs the command, execution identity, executable hash, network scope, lifetime and guard generation. With `allow-network … sandbox …` the hashed executable is the sandbox launcher.
+2. **Install.** A runner waits inside a transient systemd service. The launcher records a pending grant, installs timed rules and reads them back. It releases the runner only after checking the [same cgroup](https://github.com/systemd/systemd/issues/22527) is still populated. The runner rechecks its identity, cgroup and executable hash before execution.
+3. **Expire and clean up.** Each rule depends on a timed protocol set. On exit the launcher removes the grant. After interruption, `--reap` reconciles recorded transactions once the corresponding cgroups disappear.
 
-Read-back checks protocols, timers and rule handles. The launcher fingerprints rules to detect later changes. It does not independently match the returned cgroup, address and port to the intended grant.
+`describe()` checks protocols, timers and rule handles. It does not independently compare the returned cgroup, address or port with the signed request. `inspect()` compares saved fingerprints at specific checkpoints. A later mismatch can stop a new launch, but the check cannot prevent a firewall change or undo traffic already sent.
+
+## What remains for Goal 2
+
+The launcher currently writes nftables rules for every grant. Linux [checks `CAP_NET_ADMIN`](https://github.com/gregkh/linux/blob/v7.3.9/net/netfilter/nfnetlink.c#L650-L666) for firewall administration through Netfilter netlink. Restricting access to the `nft` executable alone would leave that authority intact.
+
+The open question is how to reserve rule updates for a trusted component that verifies owner approval. Recovery needs separate authorization so that a root job cannot use it to turn off the guard. The [acceptance tests](#acceptance-tests) cover both rejection and recovery.
 
 ## Proposed relay for one TCP stream
 
-The current launcher needs firewall write access for each grant. A temporary relay could remove that requirement for stream-aware clients. Like [Qubes ConnectTCP](https://doc.qubes-os.org/en/latest/user/security-in-qubes/firewall.html#opening-a-single-tcp-port-to-other-network-isolated-qube), it would expose one service to an isolated client.
+A relay could keep firewall rules fixed for clients that can use a byte stream. As in [Qubes ConnectTCP](https://doc.qubes-os.org/en/latest/user/security-in-qubes/firewall.html#opening-a-single-tcp-port-to-other-network-isolated-qube), the client would receive access to one service. This proposal covers a narrower use case than today's TCP and UDP grants.
 
 ```mermaid
 flowchart TD
@@ -36,13 +65,15 @@ flowchart TD
     R <-->|TCP| P["Approved IPv4 address and port"]
 ```
 
-- **Approve once.** Bind the signature to the job, executable, arguments, privileges, endpoint, deadline, boot, policy version and network attachment. Reject replay with a single-use nonce. The owner's UID alone grants nothing.
-- **Keep the socket in the relay.** Fixed rules permit application egress only from the protected relay role. The relay connects only to the signed numeric endpoint. Even without `sandbox`, isolate the job from inherited sockets, shared proxies and other jobs' streams. Reject DNS names, UDP and broader requests. Any future public-only grant must exclude local networks.
-- **Revoke.** Close both ends on job exit, withdrawal, expiry or network change. Invalidate grants before traffic resumes after sleep. A hard deadline needs independent packet enforcement if the relay stalls.
+- **Approve once.** Bind the signature to the job, executable, arguments, privileges, endpoint, deadline, boot, policy version and network attachment. Reject replay with a single-use nonce.
+- **Keep the socket in the relay.** Allow application egress only from the protected relay role. Isolate the job from inherited sockets, shared proxies and other jobs' streams. Accept only the signed numeric IPv4 address and TCP port. Reject DNS names, UDP and broader requests.
+- **Revoke.** Close both ends on exit, withdrawal, expiry or network change. Invalidate grants before traffic resumes after sleep. Enforcing a hard deadline if the relay stalls requires independent packet enforcement.
+
+[The loopback experiment](tests/test_1.py) adds a test-only seccomp filter, exchanges four bytes each way and checks closure at both ends. Its timer starts after the reply. It leaves signed approval, a stalled relay and host-root resistance untested.
 
 ## Proposed boot policy
 
-The existing internal `--boot` path loads rules without verifying a signed boot policy. A trusted one-shot loader must verify and apply the policy before any network path becomes usable, including early boot.
+The internal `--boot` path checks for PID 1 as the parent, an invocation ID and a root-owned opt-in file. It does not verify a signed boot policy. The following design would make a trusted one-shot loader responsible for verifying and installing the policy before networking becomes usable.
 
 ```mermaid
 flowchart TD
@@ -53,16 +84,34 @@ flowchart TD
     C -->|Yes| D["Start required link services with zero grants"]
 ```
 
-Only a full verified boot may activate a staged, owner-signed policy. Protect verification keys from replacement and the minimum accepted version from rollback. Authorize recovery separately. [Service ordering](https://systemd.io/NETWORK_ONLINE/) alone cannot enforce this if the loader fails or never runs.
+Only a full verified boot would activate a staged, owner-signed policy. Protect the verification keys and minimum accepted version against replacement or rollback. Authorize recovery separately. [Service ordering](https://systemd.io/NETWORK_ONLINE/) alone cannot enforce this if the loader fails or never runs.
 
-Mandatory access controls must prevent administrators and services from modifying the firewall, restarting the loader, changing routes or service definitions, opening raw sockets or impersonating the relay. Shared services must never forward unapproved requests.
+## Research leads for Goal 1
+
+Start with a small SELinux module on top of Fedora's defaults to avoid maintaining a fork of the distribution policy. Evaluate AppArmor separately. [SELinux](https://github.com/gregkh/linux/blob/v7.3.9/security/selinux/hooks.c#L8037-L8041) and [AppArmor](https://github.com/gregkh/linux/blob/v7.3.9/security/apparmor/lsm.c#L2648-L2652) are [mutually exclusive on this kernel](https://github.com/gregkh/linux/blob/v7.3.9/security/lsm_init.c#L173-L184).
+
+### SELinux on Fedora
+
+- **Reduce existing permissions.** Since [SELinux userspace 3.6](https://developers.redhat.com/articles/2025/06/04/how-selinux-deny-rules-improve-system-security), a [CIL `deny` rule](https://github.com/SELinuxProject/selinux/blob/3.11/secilc/docs/cil_access_vector_rules.md#deny) can subtract permissions from existing `allow` rules at policy build time. With Fedora's targeted policy in enforcing mode, test whether only the approved component retains firewall administration rights. Check the resulting permissions of unconfined domains and services that can act on behalf of root.
+- **Protect the loaded policy.** In [Fedora's policy](https://github.com/fedora-selinux/selinux-policy/blob/v45.34/policy/modules/kernel/selinux.te#L63-L88), `secure_mode_policyload` can block live policy reloads, boolean changes and switching out of enforcing mode. Rehearse [recovery](https://access.redhat.com/kb/7047896) in a disposable VM before testing the lock.
+
+### AppArmor alternative
+
+Load enforcing profiles before evaluating [`lock_policy`](https://github.com/gregkh/linux/blob/v7.3.9/security/apparmor/lsm.c#L2032-L2039). The kernel [rejects profile loads, replacements and removals](https://github.com/gregkh/linux/blob/v7.3.9/security/apparmor/policy.c#L1004-L1016) until reboot. Tasks [outside profile coverage](https://docs.kernel.org/admin-guide/LSM/apparmor.html) remain unconfined.
+
+### What to test before adopting Goal 1
+
+Both locks protect the loaded security policy. Neither locks nftables automatically. Test explicit access controls on the firewall and on the component that authorizes changes. Check whether host root can change routes, restart the loader, modify service definitions, open raw sockets, impersonate the relay or obtain unapproved forwarding through a shared service. Repeat after a distribution policy update and reboot. Record exceptions, broken services and recovery work to judge whether the design is affordable to maintain.
 
 ## Acceptance tests
 
-Use a [disposable VM with console access](README.md#network-lab-procedure). Observe packets externally. Repeat on isolated hardware to verify standalone behavior.
+Use a [disposable VM with console recovery](README.md#network-lab-procedure). Confirm the test endpoints work before activation and observe traffic outside the guest. These are expected outcomes. The automated suite does not verify live firewall behavior.
 
-| Stage | Expected result |
+| Stage | Pass condition |
 | --- | --- |
-| Current guard | Only the approved job reaches the example endpoint. Another job under the same UID, other ports, UDP and public IPv4 remain blocked. No application traffic leaves before approval or after expiry, even on established connections. |
-| Relay | Replays and cross-job reuse fail. An open stream stops on withdrawal, expiry, relay failure or link change. No traffic resumes under an old grant. |
-| Boot | Staging, service restarts and resume leave policy unchanged. Invalid, missing or rolled-back policy keeps networking disabled. A valid boot starts without grants. |
+| Current guard, no grant | Ordinary and root jobs cannot reach the test listener over the guarded IP path. |
+| Current guard, LAN-only grant | Only the approved job reaches TCP port 8080 on the test host. Another job under the same UID, a second port, UDP and a public IPv4 endpoint remain blocked. |
+| Current guard, expiry | Outgoing packets stop matching after expiry, including those on an established connection. Test with the guard still installed. Trial rollback removes the entire guard. |
+| Goal 2, planned | An unauthorized root attempt to edit or disable the guard fails. The rules remain intact, the listener sees no traffic, and a subsequent approved grant still works. Authorized recovery succeeds. |
+| Relay proposal | Replays and cross-job reuse fail. An open stream stops on withdrawal, expiry, relay failure or link change. No traffic resumes under an old grant. |
+| Boot proposal | Staging, service restarts and resume leave policy unchanged. Invalid, missing or rolled-back policy keeps networking disabled. A valid boot starts without grants. |
