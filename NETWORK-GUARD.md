@@ -38,23 +38,15 @@ Use [connection tracking direction](https://manpages.debian.org/trixie/nftables/
 
 ### Forwarding policy
 
-**Decision adopted, implementation pending.** The owner chooses how the guard handles `FORWARD` independently of the host's `OUTPUT` policy. Routed traffic from guests or containers can cross the host without passing through its local output hook. A job grant never changes forwarding. Protect changes to the forwarding mode like any other host policy change.
-
-| Mode | Effect on routed IP traffic |
-| --- | --- |
-| `deny` | Drop forwarded packets on the guarded path. Default for sensitive environments. |
-| `unmanaged` | Leave forwarding to the existing system policy. The guard neither enables forwarding nor grants access. |
-| `restricted` (future) | Allow only owner-approved forwarding rules, subject to the existing firewall. |
-
-Before activation, show the selected mode and warn if it could disconnect detected VM or container networks. A guard inside a VM applies to the guest. On a virtualization host, check [bridge traffic](https://docs.kernel.org/networking/bridge.html#netfilter) and [flow offload](https://docs.kernel.org/networking/nf_flowtable.html) separately because the IP forward hook may not see those packets.
+**Decision adopted, implementation pending.** The owner sets the `FORWARD` policy and rules. The guard preserves them as configured and rejects attempts to change, flush or disable them without the owner's approval, even from root. Host job grants never change forwarding.
 
 **Acceptance tests for the standalone guard**
 
 - Verify that inbound SSH works for a new session and one tracked before activation. When a separate outbound grant expires, its traffic must stop while SSH continues.
-- With `unmanaged`, confirm that previously allowed and denied forwarding paths keep their behavior.
-- With `deny`, verify that a previously working routed path stays blocked even during a host job's grant.
+- Configure one allowed and one denied forwarding path. Verify that both keep their behavior through activation, grant issuance and expiry.
+- Verify that unauthorized changes to `FORWARD` fail even as root and that an owner-approved change succeeds.
 
-**Current lab warning.** These modes are design choices only. The [combined executable](allow-network) still blocks new inbound SSH and drops forwarded IP traffic by default. Follow the [local VM procedure](README.md#network-lab-procedure).
+**Current lab warning.** The [combined executable](allow-network) still blocks new inbound SSH and drops forwarded IP traffic by default. Follow the [local VM procedure](README.md#network-lab-procedure).
 
 ## Threat model
 
