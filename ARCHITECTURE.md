@@ -2,12 +2,13 @@
 
 ## Independent tools
 
-**Decision.** Each tool must be installable and usable on its own. Users can also [run the sandbox inside an approved job](README.md#network-lab-procedure).
+**Decision.** Separate host policy enforcement from temporary grant requests. The [network guard](NETWORK-GUARD.md) and `sandbox` must each work independently. A live `allow-network` grant depends on the guard. Today the guard and client still share [one executable](allow-network).
 
 - [`sandbox`](sandbox) confines one program and its children. Under the adopted design, each job starts without Internet or LAN access. The user can opt into either or both for that job without changing the host firewall.
-- [`allow-network`](allow-network) controls the host's network policy, including programs launched outside the sandbox. While the guard is active, Internet and LAN access require a temporary grant. A grant specifies the destination scope, transport, optional LAN port and duration.
+- The network guard enforces the [host defaults](NETWORK-GUARD.md#planned-host-policy) for Internet, LAN and host loopback, including for jobs outside the sandbox. The guard owns firewall changes and validates exceptions. It can enforce its policy without a grant client.
+- [`allow-network`](allow-network) requests a signed, time-limited exception for one job. The client must refuse to launch that job if the guard is inactive or cannot verify its policy. Preview and signing do not require a running guard.
 
-**When combined, both policies must permit a connection.** For example, a LAN-only sandbox with an Internet-only grant gets neither. If the sandbox detects an active guard and a missing grant, it should direct the user to `allow-network`. Detection is only a hint. It must never authorize traffic, widen a request or silently invoke the other tool.
+**When combined, both policies must permit a connection.** Under the default host policy, a LAN-only sandbox with an Internet-only grant gets neither. If the sandbox detects that a required grant is missing, it should direct the user to `allow-network`. Detection is only a hint. It must never authorize traffic, widen a request or silently invoke the other tool.
 
 ## Loopback policy
 
@@ -43,13 +44,13 @@ The launcher rejects root. Before starting the program, it checks that the user 
 
 Assume an attacker can run code as host root (UID 0 in the initial user namespace). The owner controls a separate signing key.
 
-**Goal 1 — Prevent deliberate bypass by host root (future research).** Even an attacker who knows the design must be unable to send Internet or LAN traffic outside an approved grant, directly or through another process. A local design assumes a trusted kernel and must protect its enforcement and boot paths.
+**Goal 1 — Prevent deliberate bypass by host root (future research).** Even an attacker who knows the design must be unable to send traffic outside the host policy and its approved exceptions, directly or through another process. A local design assumes a trusted kernel and must protect its enforcement and boot paths.
 
-**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** While the guard is active, even a root job must obtain a temporary grant through `allow-network` for Internet or LAN access. An unauthorized attempt to edit the rules, flush the firewall or turn off the guard must fail. A determined root attacker may still find an indirect way around the policy.
+**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** The [guard's policy](NETWORK-GUARD.md#threat-model) applies equally to root. Under the default policy, Internet and LAN access require a temporary grant through `allow-network`. An unauthorized attempt to edit the rules, flush the firewall or turn off the guard must fail. A determined root attacker may still find an indirect way around the policy.
 
 We chose Goal 2 because we expect it to address a large share of likely attacks at a lower cost to build and maintain than Goal 1. This is a judgment about the scenarios below. We haven't measured attack coverage.
 
-| Scenario | What Goal 2 should do |
+| Scenario | Expected under Goal 2 with the default policy |
 | --- | --- |
 | A compromised program tries to call home, then gains root and retries. | Block both attempts unless the job has a grant. |
 | Malware arrives with instructions to turn off the firewall before connecting. | Reject the change and keep blocking traffic. The malware needs no live operator to try this. |
@@ -149,8 +150,10 @@ Use a [disposable VM with console recovery](README.md#network-lab-procedure). Co
 | Current guard, no grant | Ordinary and root jobs cannot reach the test listener over the guarded IP path. |
 | Current guard, LAN-only grant | Only the approved job reaches TCP port 8080 on the test host. Another job under the same UID, a second port, UDP and a public IPv4 endpoint remain blocked. |
 | Current guard, expiry | Outgoing packets stop matching after expiry, including those on an established connection. Test with the guard still installed. Trial rollback removes the entire guard. |
-| Independent operation, planned | Each tool works with the other absent. When combined, a LAN-only sandbox and an Internet-only grant permit no off-host connection. |
-| Host loopback, planned | With the guard active and no grants, ordinary and root jobs outside the sandbox can reach host loopback listeners. Internet and LAN traffic stays blocked. |
+| Independent operation, planned | The guard enforces its baseline without the client or sandbox. The sandbox runs without either network component. When the guard is inactive or cannot be verified, the client reports the failure without launching the job or changing the host policy. |
+| Policy composition, planned | Under the default host policy, a LAN-only sandbox and an Internet-only grant permit no off-host connection. Ending the grant leaves the guard active. |
+| Independent host settings, planned | Check all eight combinations of Internet, LAN and host loopback permissions without grants. Changing one choice leaves both others unchanged for ordinary and root jobs. |
+| Host loopback, planned | With the default guard policy and no grants, ordinary and root jobs outside the sandbox can reach host loopback listeners. Internet and LAN traffic stays blocked. |
 | Offline sandbox, planned | The job and its children cannot create IPv4 or IPv6 TCP or UDP sockets, even with private `lo` up. No open IP socket reaches them through inheritance or descriptor passing. Local Unix socket pairs still work. |
 | Private loopback only, planned | Two processes in one job can communicate over private loopback. They cannot reach another job's listener, the host, the LAN or the Internet. |
 | Host loopback exception, planned | Host listeners on `127.0.0.1` and `::1` stay inaccessible even with Internet or LAN access. An explicit exception permits host loopback for that job alone without widening external access. Repeat with the guard on and off. |

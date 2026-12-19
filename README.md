@@ -1,16 +1,17 @@
 # lock
 
-Two [independent Linux tools](ARCHITECTURE.md#independent-tools) for running a program with less access. Both are experimental. Use either one on its own, or run `allow-network … sandbox …` to combine them.
+Two experimental Linux commands ship today. Use `sandbox` to confine a program and `allow-network` to manage host network restrictions and temporary job grants. The [planned split](ARCHITECTURE.md#independent-tools) gives the guard and the grant client separate roles.
 
 | Tool | What it does | What to watch for |
 | --- | --- | --- |
 | [`sandbox`](#try-the-sandbox) | Confines a program and its children under an ordinary user account. It limits access to files, other processes and system calls. | It shares the host IP network. Programs can still reach services allowed by the host firewall, including loopback. |
-| [`allow-network`](#preview-a-network-grant-without-privileges) | Gives one systemd job temporary IPv4 access while a separately activated nftables guard blocks other traffic by default. | The guard affects the whole network namespace. The job keeps the account's usual file access unless you add `sandbox`. |
+| [Network guard](NETWORK-GUARD.md) | Enforces a default-deny IP policy across the host network namespace, including jobs outside `sandbox`. | Currently part of `allow-network`. The standalone guard is planned. |
+| [`allow-network`](#preview-a-network-grant-without-privileges) | Requests temporary IPv4 access for one systemd job. | A live grant requires an active guard. The job keeps the account's usual file access unless you add `sandbox`. |
 | `allow-network … sandbox …` | Runs the sandbox inside the approved job. | The program can send anything it can read to a permitted destination. |
 
-**The network guard still trusts host administrators.** It denies IP traffic by default while active, but root can remove its rules. We adopted [Goal 2](ARCHITECTURE.md#network-threat-model) to block unauthorized rule changes and require a grant for Internet or LAN access even for root. Preventing every deliberate bypass by host root remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
+**The network guard still trusts host administrators.** Root can remove its rules. The [guard threat model](NETWORK-GUARD.md#threat-model) targets direct tampering first. Preventing every deliberate bypass by host root remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
 
-**Planned [loopback policy](ARCHITECTURE.md#loopback-policy).** The guard will allow host loopback outside the sandbox. Sandboxed jobs will start with no IP access, including private loopback. You can opt into private loopback alone for programs that communicate within one job. Host loopback will always require separate permission, even with Internet or LAN access.
+**Planned [host policy](NETWORK-GUARD.md#planned-host-policy).** Internet, LAN and host loopback will have independent settings. The default will block Internet and LAN access and allow host loopback. [Sandboxed jobs](ARCHITECTURE.md#loopback-policy) will start with no IP access, including private loopback. Host loopback will require separate permission even with Internet or LAN access.
 
 **Today**, the active guard blocks IP loopback and the standalone sandbox shares the host network.
 
@@ -69,6 +70,8 @@ The first command prints the default policy. The second adds a 20-second grant f
 | `--ttl N` | Sets the job lifetime in seconds, from 10 to 7200. The default is 600. Service startup uses some of that time. |
 
 ## Network lab procedure
+
+This lab applies to the current combined `allow-network` executable. The standalone guard's activation procedure is undecided.
 
 **Use a disposable VM with a local Linux virtual console and a tested snapshot.** By default the guard blocks SSH, DHCP, IP loopback, IPv6 and forwarded IP traffic. It can disconnect existing sessions. Keep it off remote machines and virtualization hosts. The trial timer can fail.
 
