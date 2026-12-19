@@ -11,14 +11,21 @@
 
 ## Loopback policy
 
-**Decision adopted, implementation pending.** Keep host services usable while the guard is active. Require a separate, explicit choice before a sandboxed job can reach them over host loopback.
+**Decision adopted, implementation pending.** Outside `sandbox`, the guard will allow host loopback (`lo`) by default for ordinary users and root alike. Inside `sandbox`, the default job will have no IP access, even to its own private loopback.
 
-| Context | Intended default |
-| --- | --- |
-| Outside `sandbox`, guard active | The guard allows host loopback (`lo`) without a grant for ordinary users and root alike. |
-| Inside `sandbox`, with or without the guard | The job can use its own private loopback. Access to host loopback requires an explicit exception for that job. |
+| Sandbox policy | Private loopback | Host loopback | Internet and LAN |
+| --- | --- | --- | --- |
+| Default, no network | Blocked | Blocked | Blocked |
+| Private loopback only | Allowed within the job | Blocked | Blocked |
+| Internet, LAN or both | Allowed within the job | Blocked | Only the requested scope, subject to host policy |
 
-Internet and LAN permissions never imply host loopback access. A loopback exception alone grants neither Internet nor LAN access. This keeps local applications working, but an untrusted program outside the sandbox may also reach a host service that forwards requests. Such services should check which clients may use them.
+Host loopback always requires a separate, explicit exception for that job. The exception alone grants no Internet or LAN access. Outside the sandbox, an untrusted program may still reach a local service that forwards requests. Such services should check which clients may use them.
+
+### Enforcing the offline default
+
+Keep a private network namespace for each offline job. Let [Bubblewrap configure its private `lo`](https://github.com/containers/bubblewrap/blob/v0.12.0/network.c#L137) as usual. In `sandbox`, use seccomp to deny creation of `AF_INET` and `AF_INET6` sockets by the program and its children. This reduces the kernel networking code available to a job that needs no IP connectivity.
+
+Keep the local Unix socket pairs needed for IPC. Prevent the job from inheriting or receiving open IP sockets, since a socket creation filter cannot revoke an existing descriptor. If the launcher cannot enforce the requested isolation, it must stop before starting the program.
 
 **Current behavior differs.** The guard currently drops IP loopback traffic. The standalone sandbox shares the host network namespace and can reach local listeners when the host firewall permits it.
 
@@ -144,7 +151,9 @@ Use a [disposable VM with console recovery](README.md#network-lab-procedure). Co
 | Current guard, expiry | Outgoing packets stop matching after expiry, including those on an established connection. Test with the guard still installed. Trial rollback removes the entire guard. |
 | Independent operation, planned | Each tool works with the other absent. When combined, a LAN-only sandbox and an Internet-only grant permit no off-host connection. |
 | Host loopback, planned | With the guard active and no grants, ordinary and root jobs outside the sandbox can reach host loopback listeners. Internet and LAN traffic stays blocked. |
-| Sandbox loopback, planned | The job reaches its private listener. Host listeners on `127.0.0.1` and `::1` remain inaccessible until explicitly allowed, even with Internet or LAN access. Repeat with the guard on and off. |
+| Offline sandbox, planned | The job and its children cannot create IPv4 or IPv6 TCP or UDP sockets, even with private `lo` up. No open IP socket reaches them through inheritance or descriptor passing. Local Unix socket pairs still work. |
+| Private loopback only, planned | Two processes in one job can communicate over private loopback. They cannot reach another job's listener, the host, the LAN or the Internet. |
+| Host loopback exception, planned | Host listeners on `127.0.0.1` and `::1` stay inaccessible even with Internet or LAN access. An explicit exception permits host loopback for that job alone without widening external access. Repeat with the guard on and off. |
 | Goal 2, planned | An unauthorized root attempt to edit or disable the guard fails. The rules remain intact, the listener sees no traffic, and a subsequent approved grant still works. Authorized recovery succeeds. |
 | Relay proposal | Replays and cross-job reuse fail. An open stream stops on withdrawal, expiry, relay failure or link change. No traffic resumes under an old grant. |
 | Boot proposal | Staging, service restarts and resume leave policy unchanged. Invalid, missing or rolled-back policy keeps networking disabled. A valid boot starts without grants. |

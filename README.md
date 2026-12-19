@@ -10,7 +10,9 @@ Two [independent Linux tools](ARCHITECTURE.md#independent-tools) for running a p
 
 **The network guard still trusts host administrators.** It denies IP traffic by default while active, but root can remove its rules. We adopted [Goal 2](ARCHITECTURE.md#network-threat-model) to block unauthorized rule changes and require a grant for Internet or LAN access even for root. Preventing every deliberate bypass by host root remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
 
-**Planned [loopback policy](ARCHITECTURE.md#loopback-policy).** The guard will allow host loopback by default. A sandboxed job will have private loopback and will need explicit permission to reach host loopback, even with Internet or LAN access. Today the active guard blocks loopback, and the standalone sandbox shares the host network.
+**Planned [loopback policy](ARCHITECTURE.md#loopback-policy).** The guard will allow host loopback outside the sandbox. Sandboxed jobs will start with no IP access, including private loopback. You can opt into private loopback alone for programs that communicate within one job. Host loopback will always require separate permission, even with Internet or LAN access.
+
+**Today**, the active guard blocks IP loopback and the standalone sandbox shares the host network.
 
 Both tools rely on the local kernel. Inside a VM their controls apply to the guest. If you cannot trust the guest, enforce network restrictions outside it as well.
 
