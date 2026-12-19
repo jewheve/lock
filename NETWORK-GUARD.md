@@ -30,6 +30,32 @@ An allowed category is available without a grant, subject to other controls. A d
 
 The [sandbox loopback policy](ARCHITECTURE.md#loopback-policy) is separate. A host that permits `lo` still requires an explicit sandbox exception before a sandboxed job can reach host listeners. Permission inside the sandbox cannot override a host denial.
 
+### Host connections and replies
+
+The standalone guard will enforce the host defaults in `OUTPUT` and leave `INPUT` to the existing firewall. If that firewall admits an SSH connection to the host, the guard must allow tracked replies to the client. An SSH connection initiated by the host still follows the destination policy.
+
+Use [connection tracking direction](https://manpages.debian.org/trixie/nftables/nftables.8.en.html#CONNTRACK_EXPRESSIONS) to distinguish replies from host-initiated traffic. A blanket exception for established connections would let a host-initiated flow outlive its grant. Check the grant on every outgoing packet that depends on it.
+
+### Forwarding policy
+
+**Decision adopted, implementation pending.** The owner chooses how the guard handles `FORWARD` independently of the host's `OUTPUT` policy. Routed traffic from guests or containers can cross the host without passing through its local output hook. A job grant never changes forwarding. Protect changes to the forwarding mode like any other host policy change.
+
+| Mode | Effect on routed IP traffic |
+| --- | --- |
+| `deny` | Drop forwarded packets on the guarded path. Default for sensitive environments. |
+| `unmanaged` | Leave forwarding to the existing system policy. The guard neither enables forwarding nor grants access. |
+| `restricted` (future) | Allow only owner-approved forwarding rules, subject to the existing firewall. |
+
+Before activation, show the selected mode and warn if it could disconnect detected VM or container networks. A guard inside a VM applies to the guest. On a virtualization host, check [bridge traffic](https://docs.kernel.org/networking/bridge.html#netfilter) and [flow offload](https://docs.kernel.org/networking/nf_flowtable.html) separately because the IP forward hook may not see those packets.
+
+**Acceptance tests for the standalone guard**
+
+- Verify that inbound SSH works for a new session and one tracked before activation. When a separate outbound grant expires, its traffic must stop while SSH continues.
+- With `unmanaged`, confirm that previously allowed and denied forwarding paths keep their behavior.
+- With `deny`, verify that a previously working routed path stays blocked even during a host job's grant.
+
+**Current lab warning.** These modes are design choices only. The [combined executable](allow-network) still blocks new inbound SSH and drops forwarded IP traffic by default. Follow the [local VM procedure](README.md#network-lab-procedure).
+
 ## Threat model
 
 Assume an attacker controls an application and may gain host root. The kernel and the components enforcing policy must remain trustworthy. The owner keeps the signing key outside the attacker's control.
