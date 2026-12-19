@@ -4,7 +4,7 @@ Two experimental Linux tools for running a program with less access. Use either 
 
 | Tool | What it does | What to watch for |
 | --- | --- | --- |
-| [`sandbox`](#try-the-sandbox) | Limits the files, processes and system calls available to a program. | It shares the host IP network. Programs can still reach services allowed by the host firewall, including loopback. |
+| [`sandbox`](#try-the-sandbox) | Confines a program and its children under an ordinary user account. It limits access to files, other processes and system calls. | It shares the host IP network. Programs can still reach services allowed by the host firewall, including loopback. |
 | [`allow-network`](#preview-a-network-grant-without-privileges) | Gives one systemd job temporary IPv4 access while a separately activated nftables guard blocks other traffic by default. | The guard affects the whole network namespace. The job keeps the account's usual file access unless you add `sandbox`. |
 | `allow-network … sandbox …` | Runs the sandbox inside the approved job. | The program can send anything it can read to a permitted destination. |
 
@@ -14,7 +14,12 @@ Both tools rely on the local kernel. Inside a VM their controls apply to the gue
 
 ## Try the sandbox
 
-Run as an ordinary user. The scripts use `/usr/bin/python3 -IS` and the standard library. The sandbox needs 64-bit x86-64 or AArch64 Linux, merged `/usr`, user namespaces, `openat2`, a non-setuid `/usr/bin/bwrap` with the options used here, and `libseccomp.so.2`.
+Use `sandbox` when a program needs less access than your account has. For example, you can let it read a copy of one document while keeping the rest of your home directory private. Run it as an [ordinary user](ARCHITECTURE.md#sandbox-threat-model).
+
+> [!WARNING]
+> Run a program as root only if the task requires it and you fully trust the program and everything it runs. You don't need `sandbox` for that trusted administrative task. The launcher refuses to run as root.
+
+The scripts use `/usr/bin/python3 -IS` and the standard library. The sandbox needs 64-bit x86-64 or AArch64 Linux, merged `/usr`, user namespaces, `openat2`, a non-setuid `/usr/bin/bwrap` with the options used here, and `libseccomp.so.2`.
 
 ```sh
 ./sandbox --check

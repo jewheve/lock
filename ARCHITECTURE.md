@@ -1,6 +1,16 @@
 # How lock controls a job
 
-[`sandbox`](sandbox) limits local access. [`allow-network`](allow-network) controls temporary network access. You can use them independently or [run the sandbox inside an approved job](README.md#network-lab-procedure). The decision below concerns `allow-network` only.
+[`sandbox`](sandbox) limits local access. [`allow-network`](allow-network) controls temporary network access. You can use them independently or [run the sandbox inside an approved job](README.md#network-lab-procedure).
+
+## Sandbox threat model
+
+Assume an attacker controls a program running as an ordinary user and any children it starts. The goal is to protect the rest of the user's files and session from those processes and reduce their opportunities to gain privileges.
+
+For example, a compromised document reader should be able to read the copy supplied through `--file` without being able to modify the original or browse the user's home directory. The reader can still send the copy to any destination the network policy permits.
+
+The launcher rejects root. Before starting the program, it checks that the user and group IDs match the caller's nonzero IDs, that the process has dropped its capabilities and that [`no_new_privs`](https://docs.kernel.org/userspace-api/no_new_privs.html) and the selected seccomp filter are active. If a check fails, the program never starts.
+
+**Root workloads are outside this model.** The sandbox relies on a trusted kernel and host administrator. It offers no containment guarantee after an attacker gains host root. The separate `allow-network --root` option runs a trusted package manager outside the sandbox.
 
 ## Network threat model
 
