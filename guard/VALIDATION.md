@@ -1,5 +1,15 @@
 # Test 2 validation record
 
+## Cancelling a signed sandbox job
+
+20 December 2026 · [Tested revision](https://github.com/jewheve/lock/commit/c39c437a8952f2d5533ed9000ce2b1f74a7aa218d4d71af46e30628522935b2f) · [Guest log](https://github.com/jewheve/lock/actions/runs/50647323572/job/156280780819) · [Isolated labs](https://github.com/jewheve/lock/actions/runs/50647323572/job/156280780319) · [Regression tests](https://github.com/jewheve/lock/actions/runs/50647323583)
+
+The disconnected Debian 13 guest completed four boots on Linux `6.12.117+deb13-amd64` with systemd 257.13, nftables 1.1.3, Bubblewrap 0.12.0 and libseccomp 2.6.0. On boot 2 the installed client requested a signed `sandbox --network host` job. Inside the private home, the test confirmed that procfs and `/usr/local` were absent. Child processes reached TCP 8080, failed on 443 and reached 8080 again.
+
+The guest observed one TCP grant before interrupting the launcher and zero afterwards, within the 90-second lifetime. The unit stopped, its cgroup was empty or removed, the launch gate disappeared and guard status was unchanged. TCP evidence came from the application and set readback. The two separate UDP captures matched 12 and 5 markers with zero capture drops. The signed policy digest was `51e15acb4fcc1e2f6c81a14807735d85d2b409a1083c3fa52ffd3297782da697`.
+
+Regression tests recorded 116 passes and one skip for an inactive host Python shadow stack. Interrupted enrollment, stop errors and interrupted first staging were simulated offline. Codex reviewed the job logs. Independent deployment review remains open.
+
 ## Signed job v2 and sandbox retest
 
 20 December 2026 · [Tested revision](https://github.com/jewheve/lock/commit/c78464af8fa97c5bf74a3ba0f582b3b1b74cb80d3201dde80eb784488f23821d) · [Regression tests](https://github.com/jewheve/lock/actions/runs/50633352753) · [Isolated labs](https://github.com/jewheve/lock/actions/runs/50633352740/job/156236967953) · [Guest boots](https://github.com/jewheve/lock/actions/runs/50633352740/job/156236968279)
@@ -73,8 +83,8 @@ The final trial passed 49 guard tests and the C header assertions both locally a
 | A and B | Offline regression, staging, isolated native compilation and round trip | Repeat against the exact target build and its negative cases. |
 | C | Direct ownership behavior passed on the hosted VM | Retain the log and have a second reviewer reproduce it on the target. |
 | D | Worker exit, idle, reload, manager re-exec and launcher cancellation | Exercise interruption of the worker itself during admission. |
-| E | IPv4 TCP and UDP, controlled forwarding, root denial and IPv6 denial including `::1` | Test IPv4 SSH and alternate IPv4 loopback and LAN policies. Verify traffic with independent capture. |
-| F | Overlapping grants for one UID, interruption before approval and separate packet expiry checks | Exercise simultaneous submission, interruption after approval and replay on an installed system. |
+| E | IPv4 TCP and UDP, receiving-side UDP captures, controlled forwarding, root denial and IPv6 denial including `::1` | Test IPv4 SSH and alternate IPv4 loopback and LAN policies. Verify TCP with independent capture. |
+| F | Overlapping grants for one UID, interruption before approval, sandbox cancellation after approval and packet expiry checks | Exercise simultaneous submission and replay on an installed system. |
 | G | Missing package, networkd dependency and signed disable | Verify the boot chain, external signer, offline recovery, anti-rollback state and mandatory controls on privileged processes. |
 | H | Hosted Linux VMs and a Debian guest | Validate actual VM and firewall managers on a physical test host. Record separate SELinux and AppArmor results. |
 
