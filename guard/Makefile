@@ -14,7 +14,7 @@ install:
 	install -m 0755 ../allow-network $(BIN)/allow-network
 	install -m 0755 lock-guard $(LIB)/lock-guard
 	install -m 0644 nf.py runtime.py policy.py engine.nft $(LIB)/
-	install -m 0644 systemd/lock-guard.* systemd/lock-guard-boot.service $(UNITS)/
+	install -m 0644 systemd/lock-guard.socket systemd/lock-guard.service systemd/lock-guard-boot.service $(UNITS)/
 	ln -sfn /usr/local/lib/lock-guard/lock-guard $(SBIN)/lock-guard
 
 test:

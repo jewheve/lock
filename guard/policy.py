@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 ENV = {'HOME': '/', 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
 SSH = '/usr/bin/ssh-keygen'
 POLICY = 'lock-policy-v1'
-JOB = 'lock-job-v1'
+JOB = 'lock-job-v2'
 MAX = 256 * 1024
 ZERO = '0' * 64
 NFT = '/usr/sbin/nft'
@@ -156,7 +156,7 @@ def successor(previous, candidate, host, owner):
 
 
 def check_job(m, now=None):
-    fields(m, 'domain host boot policy tag cgroup uid gid argv executable ip port proto seconds issued')
+    fields(m, 'domain host boot policy tag cgroup uid gid cwd path argv executable ip port proto seconds issued')
     need(m['domain'] == JOB and token(m['host'], 32) and token(m['boot'], 32)
          and token(m['policy'], 64) and token(m['executable'], 64), 'bad job identity')
     need(re.fullmatch(r'lg[0-9a-f]{32}', m['tag']), 'invalid unit')
@@ -168,6 +168,10 @@ def check_job(m, now=None):
     need(str(addr) == m['ip'] and not any((addr.is_loopback, addr.is_multicast,
          addr.is_reserved, addr.is_link_local, addr.is_unspecified)) and addr.packed[0] != 0,
          'use a numeric unicast IPv4 destination')
+    for name in ('cwd', 'path'):
+        value = m[name]
+        need(isinstance(value, str) and value.startswith('/') and '\0' not in value
+             and '..' not in value.split('/'), 'invalid job ' + name)
     args = m['argv']
     need(isinstance(args, list) and 1 <= len(args) <= 128 and
          all(isinstance(arg, str) and '\0' not in arg for arg in args) and

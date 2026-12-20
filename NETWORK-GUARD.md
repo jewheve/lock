@@ -14,7 +14,7 @@ The project and all its tools are designed for IPv4 only. The default policy den
 | `lock-guard` | The active [engine](guard/engine.nft) drops IPv6 first in both host hooks. Tracked replies, owner rules, loopback and grants cannot override these drops. |
 | `sandbox` | Both CLI and GUI deny creation of `AF_INET6` sockets before the program runs. Descendants inherit the filter. The generated resolver file contains only IPv4 servers. |
 
-The standalone guard covers local input and output in its network namespace. The owner controls forwarded packets separately. The sandbox shares the host network. Its socket filter cannot revoke a socket passed by another process, for example through GUI IPC. Use an active guard for host-wide packet filtering.
+The standalone guard covers local input and output in its network namespace. The owner controls forwarded packets separately. Only `sandbox --network host` shares the host network. Offline mode denies new IPv4 and IPv6 sockets. Loopback mode uses a private IPv4 loopback interface. Its socket filter cannot revoke a socket passed by another process, for example through GUI IPC. Use an active guard for host-wide packet filtering.
 
 ## Responsibilities
 
@@ -40,7 +40,7 @@ For example, a workstation can allow LAN printers and local services while block
 
 An allowed category is available without a grant, subject to other controls. A denied category stays blocked unless the guard authorizes a scoped exception. Expiry removes only that exception. A grant never changes another job's permissions. Allowing outbound connections does not open inbound services or enable forwarding.
 
-The [sandbox loopback policy](ARCHITECTURE.md#loopback-policy) is separate. A host that permits `lo` still requires an explicit sandbox exception before a sandboxed job can reach host listeners. Permission inside the sandbox cannot override a host denial.
+The [sandbox loopback policy](ARCHITECTURE.md#loopback-policy) is separate. Currently `--network host` includes host loopback where the firewall permits it. Separate loopback authorization is planned. Permission inside the sandbox cannot override a host denial.
 
 ### Host connections and replies
 

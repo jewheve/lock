@@ -9,20 +9,20 @@
 
 | Tool | Use it for | Network behavior |
 | --- | --- | --- |
-| [`sandbox`](#try-the-sandbox) | Limit access to files, processes and system calls for a program and its children. | Denies IPv6 socket creation in CLI and GUI mode. IPv4 uses the host network. |
+| [`sandbox`](#try-the-sandbox) | Limit access to files, processes and system calls for a program and its children. | Offline by default. Select private IPv4 loopback or opt into the host network explicitly. |
 | [`lock-guard`](guard/README.md) | Stage a signed host policy and grant one job temporary access to an IPv4 address, port and protocol. | Drops host IPv6 input and output before any exceptions. The supplied policy allows IPv4 loopback and tracked replies. |
 | [`allow-network`](#preview-a-network-grant-without-privileges) | Preview a request or submit it to the active guard. | Requests one IPv4 address, port and protocol for a limited time. Cannot activate the guard or edit firewall rules. |
 
 > [!WARNING]
 > For live tests, use a disposable VM with console access and a tested snapshot. Follow the [guard guide](guard/README.md) for installation, signed activation and recovery.
 
-See [IPv6 enforcement by tool](NETWORK-GUARD.md#ipv6-policy) for the scope of each control. A grant leaves the program's file access unchanged. You can run `allow-network … sandbox …` to combine restrictions. A program can send anything it can read to a permitted destination.
+See [IPv6 enforcement by tool](NETWORK-GUARD.md#ipv6-policy) for the scope of each control. A grant leaves the program's file access unchanged. You can run `allow-network … -- sandbox --network host …` to combine restrictions. A program can send anything it can read to a permitted destination.
 
 ## What the tests establish
 
 In [Test 2](tests/test_2.py), a separate root process with `CAP_NET_ADMIN` changed a control table. The standalone guard's owned table rejected the same six operations. This result depends on protecting the owner socket, boot chain and service manager. Inside a VM the guard controls only the guest. See the [results and limits](guard/VALIDATION.md), [test workflow](.github/workflows/guard-test-2.yml) and [release gates](guard/ACCEPTANCE.md).
 
-The [planned host settings](NETWORK-GUARD.md#planned-host-policy) and [offline sandbox default](ARCHITECTURE.md#loopback-policy) are still under development. Protection against a fully privileged host administrator remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
+Independent [host settings](NETWORK-GUARD.md#planned-host-policy) for LAN, Internet and loopback are still under development. Protection against a fully privileged host administrator remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
 
 ## Try the sandbox
 
@@ -39,6 +39,14 @@ The scripts use `/usr/bin/python3 -IS` and the standard library. The sandbox nee
 ./sandbox --exec-file /usr/bin/echo "hello"
 ./sandbox --seconds 5 ssh -V
 ```
+
+| Network mode | What the job can use |
+| --- | --- |
+| Default or `--network offline` | Private network namespace. Both CLI and GUI deny new IPv4 and IPv6 sockets. |
+| `--network loopback` | Private IPv4 loopback shared only with processes inside this job. |
+| `--network host` | The host IPv4 network, including local services, subject to host firewall rules. |
+
+Only host mode imports IPv4 DNS servers. The launcher stops if namespace setup fails. GUI applications can still exchange data and open descriptors with a Wayland peer. Use CLI mode for untrusted documents.
 
 - Options precede the program. The default wall time is 120 seconds. A timeout returns 124. The launcher caps combined output at 16 MiB, escapes terminal controls on a TTY and preserves raw bytes when redirected. Treat redirected output as untrusted.
 - Standard input is `/dev/null`. Interactive passwords, PTYs, SSH agent forwarding and the caller's home directory are unavailable. The CLI exposes selected read-only system trees, a private home and temporary storage, five basic devices and private shared memory. It omits procfs and sysfs.
@@ -66,14 +74,19 @@ The client invokes only `/usr/local/sbin/lock-guard run` through `doas` or `sudo
 
 | Option | Request scope |
 | --- | --- |
+| `--cwd` | Absolute directory accessible to the job account. Defaults to the directory where you requested the job. |
 | `--ip` | One numeric unicast IPv4 address. `-l` and `--local` are aliases. |
 | `--port` | One required destination port from 1 to 65535. |
 | `--proto` | `tcp` by default or `udp`. Also accepts `--protocol`. |
 | `--seconds` | 10–7200 seconds, default 600. Also accepts `--ttl`. |
 
-To confine the program as well, install the reviewed `sandbox` executable at `/usr/local/bin/sandbox` and request `-- sandbox curl …`. The launcher is the signed executable in this case. Keep secrets out of arguments. See [how a grant works](ARCHITECTURE.md#how-a-grant-works).
+To confine the program as well, install the reviewed `sandbox` executable at `/usr/local/bin/sandbox` and request `-- sandbox --network host curl …`. Put the network option first. Host mode also permits any traffic already allowed by the host firewall. The launcher is the signed executable in this case. Keep secrets out of arguments. See [how a grant works](ARCHITECTURE.md#how-a-grant-works).
 
 ### Migrating older installations
+
+**Upgrade the signer, guard, client and sandbox together.** Finish running jobs first. Job approvals now use `lock-job-v2` and bind the working directory, original argument vector and resolved executable path. Obtain a fresh approval after the upgrade. Existing signed host policies keep their format. Back up the matching tools, policy and ledger together and test recovery in a disconnected VM.
+
+Standalone sandbox commands now start offline. Use `--network loopback` for a local test server or `--network host` only if host access is intentional. For the shortcut, use `sandbox --network host allow-network OPTIONS -- PROGRAM`.
 
 The request client replaces the old combined executable. Retire any active installation using its matching version and recovery procedure before replacing it. The installer refuses to overwrite the client while the old runtime marker exists. The new client has no firewall administration or signing commands. Use `lock-guard status` on the host and `lock-guard approve` on the trusted signer.
 
@@ -81,7 +94,7 @@ Replace old configuration-file previews with the request above. Specify a destin
 
 ## Verification
 
-Run the following checks as an ordinary user **before** activating a guard. The relay experiment needs working loopback and Bubblewrap with `--add-seccomp-fd`. No external connection, live firewall changes or running systemd manager are required.
+Run the following checks as an ordinary user **before** activating a guard. The relay experiment needs working IPv4 loopback and Bubblewrap. No external connection, live firewall changes or running systemd manager are required.
 
 ```sh
 /usr/bin/python3 -IBS -m unittest discover -s tests -v
@@ -94,7 +107,7 @@ For a machine without Bubblewrap or merged `/usr`, run the input checks with `/u
 | --- | --- |
 | [Sandbox](tests/test_sandbox.py) | Real CLI launches, filter selection, resource limits, snapshots, terminal output and timeouts. |
 | [Request client](tests/test_network.py) | Offline previews, exact arguments, account selection, rejected administrative commands and refusal when the guard is unavailable. |
-| [TCP relay experiment](tests/test_1.py) | A test-only filter blocks direct IP socket creation. A local relay exchanges bytes and closes on withdrawal or expiry. The control case uses the stock sandbox to reach loopback. |
+| [TCP relay experiment](tests/test_1.py) | The default sandbox blocks direct IP socket creation. A local relay exchanges bytes and closes on withdrawal or expiry. The control case uses explicit host mode to reach loopback. |
 | [Standalone guard](guard/tests/test_guard.py) | Signed revisions, engine upgrades, approval checks, job launch, installation and Netlink messages. See the [build prerequisites](guard/README.md#requirements). |
 | [Test 2 · Guard ownership](tests/test_2.py) | Offline checks reject invalid controls and unexpected lab results. See the [lab guide](guard/README.md#1-test-before-installation) for the explicit ownership, traffic and boot modes. |
 

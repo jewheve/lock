@@ -49,7 +49,8 @@ def dump():
 
 def job():
     return dict(domain=p.JOB, host=HOST, boot='e'*32, policy='a'*64, tag=TAG,
-                cgroup=1025, uid=1001, gid=1001, argv=['/usr/bin/true'], executable='d'*64,
+                cgroup=1025, uid=1001, gid=1001, cwd='/home/alice/project', path='/usr/bin/true',
+                argv=['/usr/bin/alias'], executable='d'*64,
                 ip='192.0.2.1', port=443, proto='tcp', seconds=60, issued=int(time.time()))
 
 
@@ -65,6 +66,11 @@ class LaunchGate(unittest.TestCase):
         self.enterContext(patch.object(r.pwd, 'getpwuid', return_value=user))
         self.cg = self.enterContext(patch.object(Path, 'read_text',
             return_value='0::/system.slice/' + TAG + '.service\n'))
+        self.stream = self.enterContext(open('/usr/bin/true', 'rb'))
+        self.fd = self.stream.fileno()
+        self.opened = self.enterContext(patch.object(r, 'open_executable', return_value=self.stream))
+        self.enterContext(patch.object(r, 'read', return_value=b'1000000000'))
+        self.clock = self.enterContext(patch.object(r, 'boot_ns', return_value=500000000))
         self.digest = self.enterContext(patch.object(r, 'executable_hash',
             return_value=self.job['executable']))
         self.chdir = self.enterContext(patch.object(os, 'chdir'))
@@ -74,11 +80,23 @@ class LaunchGate(unittest.TestCase):
     def test_approved_exec_uses_only_job_environment(self):
         with patch.dict(os.environ, LOCK_TEST_SECRET='caller-only'):
             r.wait_for_gate(self.payload)
-        self.digest.assert_called_once_with(Path('/usr/bin/true'))
-        self.chdir.assert_called_once_with('/home/alice')
-        self.execute.assert_called_once_with('/usr/bin/true', self.job['argv'],
+        self.opened.assert_called_once_with(Path(self.job['path']))
+        self.digest.assert_called_once_with(self.stream)
+        self.chdir.assert_called_once_with(self.job['cwd'])
+        self.execute.assert_called_once_with(self.fd, self.job['argv'],
             dict(p.ENV, HOME='/home/alice', USER='alice', LOGNAME='alice'))
         self.assertEqual(p.ENV['HOME'], '/')
+
+    def test_expiry_before_gate_and_during_hash(self):
+        self.clock.return_value = 1000000000
+        with self.assertRaisesRegex(ValueError, 'expired before launch'):
+            r.wait_for_gate(self.payload)
+        self.opened.assert_not_called()
+        self.clock.side_effect = [999999999, 1000000001]
+        with self.assertRaisesRegex(ValueError, 'expired before launch'):
+            r.wait_for_gate(self.payload)
+        self.digest.assert_called_once()
+        self.execute.assert_not_called()
 
     def test_wrong_group_or_changed_binary_never_executes(self):
         self.cg.return_value = '0::/system.slice/other.service\n'
@@ -90,6 +108,28 @@ class LaunchGate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'binary changed'):
             r.wait_for_gate(self.payload)
         self.execute.assert_not_called()
+
+
+class DescriptorExecution(unittest.TestCase):
+    def launch(self, path, argv):
+        code = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import runtime as r
+with open(sys.argv[2], 'rb') as stream:
+    r.executable_hash(stream)
+    r.execute(stream.fileno(), sys.argv[3:], r.p.ENV, r.boot_ns() + 5_000_000_000)
+"""
+        return sp.check_output(['/usr/bin/python3', '-IBS', '-c', code, BASE, path, *argv],
+                               env=p.ENV, timeout=10)
+
+    def test_native_preserves_invocation_name(self):
+        out = self.launch('/usr/bin/sh', ['chosen-name', '-c', 'printf "%s" "$0"'])
+        self.assertEqual(out, b'chosen-name')
+
+    def test_sandbox_shebang_runs_by_descriptor(self):
+        out = self.launch(BASE.parent/'sandbox', ['/usr/local/bin/sandbox', '--help'])
+        self.assertIn(b'--network', out)
 
 
 class Scope(unittest.TestCase):
@@ -242,6 +282,8 @@ class Scope(unittest.TestCase):
         for field, value in [('uid', 0), ('gid', 0), ('seconds', True), ('seconds', 9), ('port', 0),
                              ('seconds', 7201), ('ip','127.0.0.1'), ('ip','::1'), ('ip','::ffff:192.0.2.1'), ('ip','224.0.0.1'),
                              ('port', 65536), ('proto','icmp'), ('argv', ['relative']), ('tag','../a'),
+                             ('cwd', 'relative'), ('cwd', '/a/../b'), ('path', 'relative'),
+                             ('path', '/usr/bin/x\0'), ('domain', 'lock-job-v1'),
                              ('cgroup',0), ('issued',int(time.time())+90)]:
             with self.subTest(field=field), self.assertRaises(ValueError):
                 p.check_job(dict(job(), **{field:value}))
@@ -392,6 +434,43 @@ class Keys(unittest.TestCase):
                 r.write(dest,b'new')
         self.assertEqual(dest.read_bytes(), b'old')
 
+    def test_interrupted_pair_requires_exact_signed_retry(self):
+        self.setup_ledger()
+        original = p.pack(self.signed)
+        r.stage(original, True)
+        candidate = self.change_engine()
+        successor = p.sign(candidate, self.d/'admin', p.POLICY)
+        body = p.pack(successor)
+        head = r.STORE / 'head.json'
+        previous = r.CONFIG / 'previous.json'
+        old_head = head.read_bytes()
+        write = r.write
+
+        def interrupt(path, data):
+            if path == head:
+                raise OSError('interrupted head')
+            write(path, data)
+
+        with patch.object(r, 'write', side_effect=interrupt), self.assertRaisesRegex(OSError, 'head'):
+            r.stage(body, True)
+        self.assertEqual(previous.read_bytes(), original)
+        self.assertEqual((r.CONFIG / 'next.json').read_bytes(), body)
+        with self.assertRaisesRegex(ValueError, 'interrupted'):
+            r.committed()
+        other = p.sign(dict(candidate, rules=RULES+' '), self.d/'admin', p.POLICY)
+        with self.assertRaisesRegex(ValueError, 'interrupted'):
+            r.stage(p.pack(other), True)
+        previous.write_bytes(p.pack(other))
+        with self.assertRaisesRegex(ValueError, 'interrupted'):
+            r.stage(body, True)
+        previous.write_bytes(original)
+        self.assertFalse(r.stage(body, False)['staged'])
+        self.assertEqual(head.read_bytes(), old_head)
+        self.assertTrue(r.stage(body, True)['staged'])
+        self.assertEqual(r.committed(), successor)
+        with self.assertRaisesRegex(ValueError, 'nonconsecutive'):
+            r.stage(body, True)
+
     def test_readback_before_success(self):
         net = Mock(port=22,cookie='cookie')
         net.info.side_effect = [None,nf.Table(4,4,0)]
@@ -463,7 +542,9 @@ class Keys(unittest.TestCase):
                     r.authorize(stub, state, p.sign(msg, self.d/'grant', p.JOB), False)
             stub.grant.assert_not_called()
             env = p.sign(job(), self.d/'grant', p.JOB)
-            self.assertEqual(r.authorize(stub, state, env, False)['status'], 'granted')
+            with patch.object(r, 'boot_ns', return_value=1000000000):
+                receipt = r.authorize(stub, state, env, False)
+            self.assertEqual(receipt, dict(status='granted', tag=TAG, deadline_ns=60500000000))
             with self.assertRaisesRegex(ValueError, 'consumed'):
                 r.authorize(stub, state, env, False)
             with self.assertRaisesRegex(ValueError, 'populated'):
@@ -483,6 +564,18 @@ class Keys(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'consumed'):
                 r.authorize(stub, state, env, False)
             stub.grant.assert_called_once()
+
+    def test_delayed_readback_is_refused(self):
+        net = Mock()
+        net.grant.return_value = 9000
+        state = dict(envelope=self.signed, boot='e'*32, digest='a'*64)
+        env = p.sign(job(), self.d/'grant', p.JOB)
+        with tempfile.TemporaryDirectory(dir=self.d) as folder, patch.object(r, 'RUN', Path(folder)), \
+                patch.object(r, 'group', return_value=(1025, True)), patch.object(r, 'check_live'), \
+                patch.object(r, 'boot_ns', side_effect=[1, 9_000_000_001]):
+            with self.assertRaisesRegex(ValueError, 'expired before launch'):
+                r.authorize(net, state, env, False)
+            net.grant.assert_called_once()
 
     def test_approval_cli(self):
         with tempfile.TemporaryDirectory(dir=self.d) as folder, patch.object(os, 'geteuid', return_value=1000), \

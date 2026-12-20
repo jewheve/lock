@@ -39,7 +39,7 @@ class Requests(unittest.TestCase):
 
     def expected(self, command=COMMAND, proto='tcp', seconds='600'):
         return [GUARD, 'run', '--user', 'alice', *ENDPOINT,
-                '--proto', proto, '--seconds', seconds, '--', *command]
+                '--proto', proto, '--seconds', seconds, '--cwd', os.getcwd(), '--', *command]
 
     def test_root_submits_only_run_and_preserves_argv(self):
         self.uid.return_value = self.euid.return_value = 0
@@ -58,18 +58,28 @@ class Requests(unittest.TestCase):
                                           *self.expected(proto='udp', seconds='10')])
 
     def test_both_sandbox_forms_submit_the_same_command(self):
-        for args in (['--boxed', *LIVE], [*ENDPOINT, 'sandbox', *COMMAND]):
+        for args in (['--boxed', *LIVE], [*ENDPOINT, 'sandbox', '--network', 'host', *COMMAND]):
             self.exec.reset_mock()
             self.main(args)
             self.exec.assert_called_once_with('/usr/bin/doas', ['/usr/bin/doas',
-                                               *self.expected([BOX, *COMMAND])])
+                                               *self.expected([BOX, '--network', 'host', *COMMAND])])
+
+    def test_explicit_network_and_directory(self):
+        for opt in ([], ['--network', 'loopback'], ['--network=offline']):
+            self.refuse([*ENDPOINT, 'sandbox', *opt, 'true'], 'sandbox --network host')
+        for cwd in ('.', 'relative', '/home/../usr'):
+            self.refuse(['--cwd', cwd, *LIVE], 'absolute job directory')
+        self.refuse(['--preview', *ENDPOINT, '--', '/usr/bin/true', *['x'] * 128], '128 arguments')
+        self.main(['--cwd', '/home/alice/work', *LIVE])
+        argv = self.exec.call_args.args[1]
+        self.assertEqual(argv[argv.index('--cwd') + 1], '/home/alice/work')
 
     def test_preview_is_offline(self):
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(self.main(['--preview', *LIVE]), 0)
         self.assertEqual(json.loads(output.getvalue()),
                          dict(user='alice', ip='192.0.2.20', port=8080,
-                              proto='tcp', seconds=600, argv=COMMAND))
+                              proto='tcp', seconds=600, cwd=os.getcwd(), argv=COMMAND))
         self.exec.assert_not_called()
         self.access.assert_not_called()
 

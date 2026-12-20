@@ -130,7 +130,7 @@ def approved_job(status):
     # listener or an expired grant must never look like a sibling denial.
     workload = """
 import os, subprocess, sys, time
-if os.getuid() != 1200:
+if os.getuid() != 1200 or os.getcwd() != '/tmp':
     sys.exit(1)
 def request(port):
     return subprocess.check_output([sys.executable, '-IS', '-c', sys.argv[1], str(port)],
@@ -152,7 +152,7 @@ print('REACHED', flush=True)
     pid, fd = pty.fork()
     if pid == 0:
         os.execve(REQUEST, [REQUEST, '--user', 'labuser', '--ip', TARGET, '--port',
-                            '8080', '--seconds', '60', '--', *argv], p.ENV)
+                            '8080', '--seconds', '60', '--cwd', '/tmp', '--', *argv], p.ENV)
     try:
         output = b''
         while b'Paste signature only > ' not in output:
@@ -161,8 +161,8 @@ print('REACHED', flush=True)
             need(chunk and len(output) < 16384, 'invalid prompt')
             output += chunk
         msg = p.check_job(p.parse(p.decode(output.splitlines()[-2].decode())))
-        expected = [os.path.realpath(argv[0]), *argv[1:]]
-        need(msg['argv'] == expected and msg['executable'] == p.sha(Path(expected[0]).read_bytes())
+        need(msg['argv'] == argv and msg['path'] == os.path.realpath(argv[0])
+             and msg['cwd'] == '/tmp' and msg['executable'] == p.sha(Path(msg['path']).read_bytes())
              and (msg['uid'], msg['gid'], msg['ip'], msg['port'], msg['proto'], msg['seconds'])
              == (1200, 1200, TARGET, 8080, 'tcp', 60)
              and all(msg[k] == status[k] for k in ('boot', 'host', 'policy')), 'unexpected challenge')

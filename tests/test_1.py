@@ -1,6 +1,6 @@
 """Test 1: deny direct IP sockets and relay one loopback TCP exchange.
 
-Run as a regular user with loopback and Bubblewrap --add-seccomp-fd available.
+Run as a regular user with IPv4 loopback and Bubblewrap available.
     /usr/bin/python3 -IBS tests/test_1.py -v
 
 This experiment checks socket creation, byte transfer and orderly shutdown.
@@ -9,8 +9,6 @@ not install a firewall, authorize grants or test a stalled relay.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import ctypes
-import errno
 import os
 from pathlib import Path
 import runpy
@@ -51,41 +49,10 @@ with open('/in/reply', 'rb', buffering=0) as reply:
 """
 
 
-def deny_socket_filter():
-    # Stack a single restriction on top of the normal CLI filter. The CLI
-    # already restricts socket() to IPv4 and uses socketpair() for local IPC.
-    lib = ctypes.CDLL('libseccomp.so.2')
-    lib.seccomp_init.restype = ctypes.c_void_p
-    lib.seccomp_release.restype = None
-    ctx = ctypes.c_void_p(lib.seccomp_init(0x7fff0000))  # SCMP_ACT_ALLOW
-    if not ctx:
-        raise RuntimeError('seccomp_init failed')
-    try:
-        nr = lib.seccomp_syscall_resolve_name(b'socket')
-        if nr < 0 or lib.seccomp_rule_add(ctx, 0x50000 | errno.EPERM, nr, 0):
-            raise RuntimeError('cannot deny socket()')
-        fd = BOX['new_memfd']('test-1-filter')
-        try:
-            if lib.seccomp_export_bpf(ctx, fd):
-                raise RuntimeError('cannot export filter')
-            BOX['seal'](fd)
-            return fd
-        except BaseException:
-            os.close(fd)
-            raise
-    finally:
-        lib.seccomp_release(ctx)
-
-
 @contextmanager
 def start_client(code, reply=None):
     argv, fds = BOX['build'](['/usr/bin/python3', '-IS', '-c', code], [])
     try:
-        fds.append(deny_socket_filter())
-        i = argv.index('--seccomp')
-        # The normal CLI filter blocks PR_SET_SECCOMP, so install it last.
-        argv[i] = '--add-seccomp-fd'
-        argv[i:i] = ['--add-seccomp-fd', str(fds[-1])]
         if reply is not None:
             # Keep stdin on /dev/null. Only this test exposes a reply FIFO.
             i = argv.index('--remount-ro')
@@ -124,14 +91,14 @@ class Test1(unittest.TestCase):
         self.listener.listen(1)
         self.endpoint = self.listener.getsockname()
 
-    def test_stock_sandbox_loopback(self):
-        # Control: the regular launcher still shares the system IP network.
+    def test_host_mode_loopback(self):
+        # Control: only explicit host mode shares the system IP network.
         code = """
 import socket, sys
 with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2) as s:
     s.sendall(b'PING')
 """
-        result = subprocess.run([SANDBOX, 'python3', '-IS', '-c', code, str(self.endpoint[1])],
+        result = subprocess.run([SANDBOX, '--network', 'host', 'python3', '-IS', '-c', code, str(self.endpoint[1])],
                                 capture_output=True, timeout=TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         with self.listener.accept()[0] as peer:

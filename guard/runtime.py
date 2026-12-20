@@ -45,13 +45,14 @@ def read(path, limit=p.MAX):
         return b
 
 
-def write(path, data):
+def write(path, data, *, mode=0o600):
     safe(path.parent, True)
     fd, temp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
             f.flush()
+            os.fchmod(f.fileno(), mode)
             os.fsync(f.fileno())
         os.replace(temp, path)
         parent = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
@@ -117,7 +118,7 @@ def _signed_record(envelope):
     return msg
 
 
-def _ledger_entry():
+def _ledger_entry(retry=None):
     """Verify the last signed revision as history, without authorizing it for use."""
     host, _ = identity()
     head = p.parse(read(STORE / 'head.json'))
@@ -129,8 +130,14 @@ def _ledger_entry():
         return None
     envelope = p.parse(read(CONFIG / 'next.json'))
     msg = _signed_record(envelope)
+    # Only check/stage of the very same verified successor may finish a
+    # write interrupted before head.json. Boot never consults the backup.
+    if (retry == envelope and msg['revision'] == head['revision'] + 1
+            and msg['previous'] == head['digest']):
+        envelope = p.parse(read(CONFIG / 'previous.json'))
+        msg = _signed_record(envelope)
     need(head['revision'] == msg['revision'] and head['digest'] == p.sha(p.pack(msg)),
-         'policy rollback or interrupted stage, restore the matching signed file offline')
+         'policy rollback or interrupted stage, verify the last signed package offline')
     return envelope
 
 
@@ -166,11 +173,13 @@ def stage(data, commit):
         doc = p.parse(data)
         msg = approved(doc)
         # Only the predecessor may refer to an earlier engine build.
-        prior = _ledger_entry()
+        prior = _ledger_entry(retry=doc)
         previous = prior['message'] if prior else None
         p.successor(previous, msg, *identity())
         rows = plan(msg)
         if commit:
+            if prior:
+                write(CONFIG / 'previous.json', p.pack(prior))
             write(dest, p.pack(doc))
             write(STORE / 'head.json', p.pack(dict(host=msg['host'], revision=msg['revision'],
                                                   digest=p.sha(p.pack(msg)), compiled=p.sha(p.pack(rows)))))
@@ -271,6 +280,17 @@ def reserve(tag):
     os.close(fd)
 
 
+def boot_ns():
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+
+def launch_budget(deadline):
+    need(type(deadline) is int and deadline > 0, 'invalid grant deadline')
+    left = deadline - boot_ns()
+    need(left > 0, 'grant expired before launch')
+    return left / 1_000_000_000
+
+
 def authorize(net, state, envelope, remove):
     active = state['envelope']['message']
     m = p.verify(envelope, active['grant_key'], p.JOB, RUN)
@@ -288,10 +308,15 @@ def authorize(net, state, envelope, remove):
     need(group(m['tag']) == (m['cgroup'], True), 'job not held at the gate')
     reserve(m['tag'])
     p.check_job(m)
-    remaining = net.grant(m['proto'], key, m['seconds'] * 1000)
+    # Start before insertion so readback and IPC can only shorten the budget.
+    start = boot_ns()
+    duration = m['seconds'] * 1000
+    remaining = net.grant(m['proto'], key, duration)
+    deadline = start + min(remaining, duration) * 1_000_000
     check_live(net)
     need(group(m['tag']) == (m['cgroup'], True), 'job left during approval')
-    return {'status': 'granted', 'tag': m['tag'], 'remaining_ms': remaining}
+    launch_budget(deadline)
+    return {'status': 'granted', 'tag': m['tag'], 'deadline_ns': deadline}
 
 
 def dispatch(net, request):
@@ -364,10 +389,33 @@ def start():
     return submit('status')  # second process must inherit the same socket
 
 
-def executable_hash(path):
+@contextmanager
+def open_executable(path):
+    # Resolve aliases once before signing. Verify the opened object again as
+    # the job user and keep that descriptor until exec, including for scripts.
+    for parent in reversed(path.parents):
+        safe(parent, True)
     safe(path)
-    with path.open('rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        st = os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022
+             and st.st_mode & 0o111, 'unsafe executable')
+        os.set_blocking(fd, True)
+        yield stream
+
+
+def executable_hash(stream):
+    return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def execute(fd, argv, env, deadline):
+    # Linux needs the read-only script fd across the interpreter transition.
+    # Keep close-on-exec for native binaries. Never retry by pathname.
+    if os.pread(fd, 2, 0) == b'#!':
+        os.set_inheritable(fd, True)
+    launch_budget(deadline)
+    os.execve(fd, argv, env)
 
 
 def run_job(args):
@@ -379,12 +427,15 @@ def run_job(args):
     if argv and argv[0] == '--':
         argv.pop(0)
     need(argv and os.path.isabs(argv[0]), 'provide an absolute executable after --')
+    need(os.execve in os.supports_fd, 'descriptor execution unavailable')
     path = Path(argv[0]).resolve(strict=True)
-    argv[0] = str(path)
-    digest = executable_hash(path)
+    with open_executable(path) as stream:
+        digest = executable_hash(stream)
+    cwd = os.getcwd() if args.cwd is None else args.cwd
     tag = 'lg' + secrets.token_hex(16)
     job = dict(domain=p.JOB, host=status['host'], boot=status['boot'], policy=status['policy'],
-               tag=tag, cgroup=1, uid=user.pw_uid, gid=user.pw_gid, argv=argv, executable=digest,
+               tag=tag, cgroup=1, uid=user.pw_uid, gid=user.pw_gid, cwd=cwd, path=str(path),
+               argv=argv, executable=digest,
                ip=args.ip, port=args.port, proto=args.proto, seconds=args.seconds, issued=int(time.time()))
     p.check_job(job)
     need(Path('/sys/fs/cgroup/cgroup.controllers').is_file(), 'requires unified cgroup v2')
@@ -393,7 +444,7 @@ def run_job(args):
     READY.chmod(0o711)
     gate = READY / tag
     need(not gate.exists(), 'existing launch gate')
-    payload = p.b64(p.pack({k: job[k] for k in ('tag', 'uid', 'gid', 'argv', 'executable')}))
+    payload = p.b64(p.pack({k: job[k] for k in ('tag', 'uid', 'gid', 'cwd', 'path', 'argv', 'executable')}))
     runner = ['/usr/bin/systemd-run', '--unit=' + tag + '.service', '--slice=system.slice',
               '--uid=' + str(user.pw_uid), '--gid=' + str(user.pw_gid), '--quiet', '--collect',
               '--wait', '--pipe', '--expand-environment=no', '--service-type=exec',
@@ -431,8 +482,11 @@ def run_job(args):
         received = submit('grant', envelope)
         need(received.get('status') == 'granted' and received['tag'] == tag and
              group(tag) == (ident, True) and proc.poll() is None, 'launch gate refused')
-        gate.touch(mode=0o600, exist_ok=False)
-        return proc.wait(timeout=args.seconds + 10)
+        deadline = received['deadline_ns']
+        launch_budget(deadline)
+        # Publish only the numeric deadline, atomically, to the waiting user.
+        write(gate, p.pack(deadline), mode=0o644)
+        return proc.wait(timeout=launch_budget(deadline) + 10)
     finally:
         gate.unlink(missing_ok=True)
         if proc.poll() is None:
@@ -449,15 +503,19 @@ def wait_for_gate(payload):
     cg = '0::/system.slice/' + cgpath(job['tag']).name
     need(os.getuid() != 0 and os.getuid() == os.geteuid() == job['uid']
          and os.getgid() == os.getegid() == job['gid'], 'unexpected launcher account')
+    gate = READY / job['tag']
     for _ in range(4200):
-        if (READY / job['tag']).is_file():
+        if gate.is_file():
             break
         time.sleep(0.05)
     else:
         raise ValueError('gate timeout')
     need(cg in Path('/proc/self/cgroup').read_text().splitlines(), 'wrong job cgroup')
-    argv = job['argv']
-    need(executable_hash(Path(argv[0])) == job['executable'], 'binary changed')
+    deadline = p.parse(read(gate, 32))
+    launch_budget(deadline)
     user = pwd.getpwuid(job['uid'])
-    os.chdir(user.pw_dir)
-    os.execve(argv[0], argv, dict(p.ENV, HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name))
+    os.chdir(job['cwd'])
+    env = dict(p.ENV, HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name)
+    with open_executable(Path(job['path'])) as stream:
+        need(executable_hash(stream) == job['executable'], 'binary changed')
+        execute(stream.fileno(), job['argv'], env, deadline)

@@ -91,6 +91,7 @@ def cli(argv):
     approve.add_argument('--key', type=Path, required=True)
     run = command('run', 'request one signed non-root job for an exact IP and port')
     run.add_argument('--user', required=True)
+    run.add_argument('--cwd', help='absolute job directory (default: current directory)')
     run.add_argument('--ip', required=True)
     run.add_argument('--port', type=int, required=True)
     run.add_argument('--proto', choices=['tcp', 'udp'], default='tcp')

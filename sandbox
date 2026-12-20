@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -IS
-"""sandbox v0.3 (lab). Generic shared-kernel process confinement.
-IPv4 sockets only. Use the independent host guard for packet filtering.
+"""sandbox v0.4 (lab). Generic shared-kernel process confinement.
+Offline by default. Host IPv4 access requires --network host.
 Start as an ordinary trusted caller. Never setuid or delegate launch options.
 """
 import argparse
@@ -26,14 +26,14 @@ MB = 1024 * 1024
 ENV = dict(PATH='/usr/bin:/usr/sbin', LANG='C.UTF-8', HOME='/home/box',
            USER='box', LOGNAME='box', SHELL='/bin/sh', TERM='dumb',
            XDG_RUNTIME_DIR='/run/user', TMPDIR='/tmp')
-EXAMPLES = """IPv4 only. Host network policy remains in effect.
+EXAMPLES = """Offline by default. Host mode shares the host's IPv4 network, including loopback.
   sandbox --check
   sandbox --file ./notes.txt wc -l /in/notes.txt
   sandbox --exec-file ./my-tool --version
-  sandbox allow-network --ip 10.0.0.20 --port 22 -- ssh -T user@10.0.0.20 id
+  sandbox --network host allow-network --ip 10.0.0.20 --port 22 -- ssh -T user@10.0.0.20 id
   sandbox --gui chromium --ozone-platform=wayland
 Requires non-setuid bwrap and libseccomp. No GUI by default, no host stdin,
-no private network namespace. Raw output if redirected. --gui intentionally
+raw output if redirected. --gui intentionally
 exposes Wayland and more kernel interfaces and needs Landlock ABI 6.
 Never retry an incompatible browser with its internal sandbox disabled."""
 # Check the actual execution environment before passing control to the app.
@@ -43,8 +43,8 @@ import ctypes as C, errno, os, stat, sys
 def require(condition):
     if not condition:
         sys.exit("sandbox: incomplete confinement, refusing exec")
-gui, expected_uid, expected_gid = map(int,sys.argv[1:4])
-del sys.argv[1:4]
+gui, expected_uid, expected_gid, offline = map(int,sys.argv[1:5])
+del sys.argv[1:5]
 l=C.CDLL(None,use_errno=True)
 require(os.getuid()==os.geteuid()==expected_uid!=0 and os.getgid()==os.getegid()==expected_gid!=0)
 require(os.getpid()==2 and os.getppid()==1 and os.getcwd()=='/home/box')
@@ -76,6 +76,9 @@ def denied(family, kind):
         require(exc.errno == errno.EPERM)
 denied(socket.AF_INET6, socket.SOCK_STREAM)
 denied(socket.AF_INET6, socket.SOCK_DGRAM)
+if offline:
+    denied(socket.AF_INET, socket.SOCK_STREAM)
+    denied(socket.AF_INET, socket.SOCK_DGRAM)
 if not gui:
     denied(socket.AF_UNIX, socket.SOCK_STREAM)
 """
@@ -128,7 +131,8 @@ def check(ok, reason):
     if not ok:
         raise ValueError(reason)
 
-def seccomp(gui):
+def seccomp(gui, network='offline'):
+    check(network in ('offline', 'loopback', 'host'), 'invalid network mode')
     lib = c.CDLL('libseccomp.so.2')
     def fn(name, ret, *args):
         f = getattr(lib, 'seccomp_' + name)
@@ -168,11 +172,13 @@ def seccomp(gui):
             rule('socketpair', Compare(0,4,1,0))
         else:
             socket_rule('socketpair',1,1,0)
-        # Both modes use the same IPv4-only allowlist. Never admit AF_INET6.
-        for kind, protocol in ((socket.SOCK_STREAM, socket.IPPROTO_TCP),
-                               (socket.SOCK_DGRAM, socket.IPPROTO_UDP)):
-            socket_rule('socket', socket.AF_INET, kind, 0)
-            socket_rule('socket', socket.AF_INET, kind, protocol)
+        # Bubblewrap brings up lo even in a private netns. Offline denies IP
+        # socket creation as well, including both explicit and default protocols.
+        if network != 'offline':
+            for kind, protocol in ((socket.SOCK_STREAM, socket.IPPROTO_TCP),
+                                   (socket.SOCK_DGRAM, socket.IPPROTO_UDP)):
+                socket_rule('socket', socket.AF_INET, kind, 0)
+                socket_rule('socket', socket.AF_INET, kind, protocol)
         for call in ('bind','connect','listen','accept4','accept','sendmmsg','recvmmsg'):
             rule(call, required=call!='accept')
         if gui:
@@ -261,10 +267,10 @@ def snapshot(path, executable=False):
     finally:
         os.close(pin)
 
-def build(command, files, gui=False, bundle=None, exec_file=False):
+def build(command, files, gui=False, bundle=None, exec_file=False, network='offline'):
     fds=[]
     try:
-        return construct(command,files,gui,bundle,exec_file,fds)
+        return construct(command,files,gui,bundle,exec_file,fds,network)
     except BaseException:
         for fd in fds:
             os.close(fd)
@@ -286,7 +292,7 @@ def resolvers(data):
             break
     return b''.join(addresses)
 
-def construct(command, files, gui, bundle, exec_file, fds):
+def construct(command, files, gui, bundle, exec_file, fds, network):
     uid, gid = os.getuid(), os.getgid()
     check(uid != 0 and gid != 0 and os.geteuid()==uid and os.getegid()==gid,
           'use an ordinary account without sudo or doas')
@@ -300,6 +306,8 @@ def construct(command, files, gui, bundle, exec_file, fds):
          '--unshare-uts','--unshare-cgroup','--disable-userns','--assert-userns-disabled',
          '--cap-drop','ALL','--new-session','--die-with-parent','--hostname','box',
          '--clearenv']
+    if network != 'host':
+        a.append('--unshare-net')
     for k,v in ENV.items():
         a.extend(['--setenv',k,v])
     for part in ('bin','sbin','lib','lib64','libexec','share'):
@@ -372,11 +380,13 @@ def construct(command, files, gui, bundle, exec_file, fds):
         names.add(name)
         blob('/in/'+name,data,'0400')
     # Provide numeric resolvers and public CA material, never the /etc tree.
-    try:
-        with open('/etc/resolv.conf','rb') as cfg:
-            dns = resolvers(cfg.read(32768))
-    except FileNotFoundError:
-        dns = b''
+    dns = b''
+    if network == 'host':
+        try:
+            with open('/etc/resolv.conf','rb') as cfg:
+                dns = resolvers(cfg.read(32768))
+        except FileNotFoundError:
+            pass
     blob('/etc/resolv.conf',dns)
     if gui:
         wd = os.environ.get('WAYLAND_DISPLAY','wayland-0')
@@ -392,7 +402,8 @@ def construct(command, files, gui, bundle, exec_file, fds):
         if os.path.isdir('/etc/fonts'):
             a.extend(['--ro-bind','/etc/fonts','/etc/fonts'])
     bootstrap=CHECK_BOOT+(GUI_BOOT if gui else '')+'\nos.execvp(sys.argv[1],sys.argv[1:])'
-    command=['/usr/bin/python3','-IS','-c',bootstrap,str(int(gui)),str(uid),str(gid),*command]
+    command=['/usr/bin/python3','-IS','-c',bootstrap,str(int(gui)),str(uid),str(gid),
+             str(int(network == 'offline')),*command]
     # Only the public trust bundle. Do not mount /etc/ssl or /etc/pki.
     for bundle in ('/etc/ssl/certs/ca-certificates.crt','/etc/pki/tls/certs/ca-bundle.crt'):
         if os.path.isfile(bundle):
@@ -403,7 +414,7 @@ def construct(command, files, gui, bundle, exec_file, fds):
             a.extend(['--setenv','SSL_CERT_FILE','/etc/ssl/certs/ca-certificates.crt',
                       '--setenv','CURL_CA_BUNDLE','/etc/ssl/certs/ca-certificates.crt'])
             break
-    fds.append(seccomp(gui))
+    fds.append(seccomp(gui,network))
     a.extend(['--remount-ro','/','--seccomp',str(fds[-1]),'--',*command])
     return a,fds
 
@@ -469,10 +480,10 @@ def supervise(p,deadline):
 def timeout_signal(signum,frame):
     raise TimeoutError
 
-def run(command,files,secs,gui=False,bundle=None,exec_file=False):
+def run(command,files,secs,gui=False,bundle=None,exec_file=False,network='offline'):
     # An ignored SIGCHLD can make waitpid lose the application's exit status.
     signal.signal(signal.SIGCHLD,signal.SIG_DFL)
-    argv,fds = build(command,files,gui,bundle,exec_file)
+    argv,fds = build(command,files,gui,bundle,exec_file,network)
     try:
         p = subprocess.Popen(argv,env={'PATH':'/usr/bin:/usr/sbin','LANG':'C'},
                  cwd='/',pass_fds=fds,stdin=subprocess.DEVNULL,
@@ -524,7 +535,7 @@ buf = (ctypes.c_uint32*2)(0x20080522,0)
 caps = (ctypes.c_uint32*6)()
 test(lib.capget(buf,caps)==0 and not any(caps),'empty effective, permitted and inherited capabilities')
 test(resource.getrlimit(resource.RLIMIT_CORE)==(0,0),'core dump limit')
-for family in (socket.AF_UNIX, socket.AF_NETLINK, socket.AF_INET6):
+for family in (socket.AF_UNIX, socket.AF_NETLINK, socket.AF_INET, socket.AF_INET6):
     try: x=socket.socket(family,socket.SOCK_STREAM)
     except OSError as e: test(e.errno==errno.EPERM,'deny '+family.name)
     else: raise SystemExit('FAILED: sockets available')
@@ -556,6 +567,8 @@ def main():
     parser=argparse.ArgumentParser(prog='sandbox',allow_abbrev=False,
                    formatter_class=argparse.RawDescriptionHelpFormatter,epilog=EXAMPLES)
     parser.add_argument('--check',action='store_true')
+    parser.add_argument('--network', choices=('offline', 'loopback', 'host'), action='append',
+                        help='default offline, private IPv4 loopback, or shared host IPv4')
     parser.add_argument('--gui',action='store_true',help='Wayland only, experimental')
     parser.add_argument('--file',action='append',default=[],help='snapshot a file at /in/BASENAME')
     parser.add_argument('--exec-file',action='store_true',help='execute an explicit local snapshot in /in')
@@ -568,9 +581,11 @@ def main():
         os.fstat(fd)
     check(1<=o.seconds<=3600,'time must be 1..3600 seconds')
     if o.check:
-        check(not(o.cmd or o.gui or o.file or o.bundle or o.exec_file),'use --check alone')
+        check(not(o.cmd or o.gui or o.file or o.bundle or o.exec_file or o.network),'use --check alone')
         os.environ['SANDBOX_CANARY']='must not appear inside'
         return run(['/usr/bin/python3','-IS','-c',PROBE],[],o.seconds)
+    check(not o.network or len(o.network) == 1, 'specify --network only once')
+    network = o.network[0] if o.network else 'offline'
     if o.cmd[:1]==['--']:
         o.cmd.pop(0)
     if not o.cmd:
@@ -578,11 +593,12 @@ def main():
         return 2
     if o.cmd[0]=='allow-network':
         # Compose outside-in. No privileged program is run by a sandboxed child.
+        check(network == 'host', 'use sandbox --network host allow-network to request a grant')
         check(not(o.gui or o.file or o.bundle or o.exec_file or o.seconds!=120),
-              'use allow-network OPTIONS sandbox OPTIONS PROGRAM for custom options')
+              'use allow-network OPTIONS -- sandbox --network host OPTIONS PROGRAM')
         path='/usr/local/bin/allow-network'
         os.execv(path,[path,'--boxed',*o.cmd[1:]])
-    return run(o.cmd,o.file,o.seconds,o.gui,o.bundle,o.exec_file)
+    return run(o.cmd,o.file,o.seconds,o.gui,o.bundle,o.exec_file,network)
 
 if __name__=='__main__':
     try:

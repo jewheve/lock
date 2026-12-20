@@ -181,10 +181,14 @@ Both status checks should show `owned` with the same policy digest, owner port I
 
 ## 6. Grant temporary access to one job
 
-Set up an unprivileged account named `alice` and an HTTP listener on the lab network, or adjust the example to match your setup. Approval requires a local terminal. Keep secrets out of command arguments. The signature covers the initial executable's identity, digest and arguments. Files that the program loads later may change independently.
+Set up an unprivileged account named `alice` and an HTTP listener on the lab network, or adjust the example to match your setup. Approval requires a local terminal. Keep secrets out of command arguments. The `lock-job-v2` signature covers the invocation name, arguments, resolved executable path, digest and working directory. The client sends its current directory unless you select an absolute `--cwd`. Choose a directory the job account can enter. The signature covers path names. It does not freeze the contents of that directory or files subsequently loaded by a program.
+
+Install matching signer, guard and client versions before requesting new grants. Finish old jobs before upgrading. The host policy and engine format are unchanged by the job protocol update. Approvals from earlier versions are rejected.
+
+The resolved executable and its parent directories must be owned by root and protected against group and other writes. The launcher hashes the open file as the job user and executes that descriptor. Native programs retain the requested invocation name. For a shebang script, Linux passes a descriptor path such as `/dev/fd/3` to the interpreter. The read-only script descriptor survives exec. Scripts that locate assets using their own file name may behave differently. The launcher never retries by path.
 
 ```sh
-sudo /usr/local/bin/allow-network --user alice --ip 192.168.50.20 \
+sudo /usr/local/bin/allow-network --user alice --cwd /home/alice --ip 192.168.50.20 \
   --port 8080 --proto tcp --seconds 30 -- /usr/bin/curl http://192.168.50.20:8080/
 ```
 
@@ -197,7 +201,7 @@ read -r POLICY
 
 Review the fields and return only the signature within 150 seconds. The worker consumes the approval before modifying the set. If the outcome is unclear, investigate before making another request. The signing machine opens no general session and keeps its passphrase local.
 
-The worker inserts the cgroup ID, destination address and port into a timed kernel set for TCP or UDP. It checks the remaining lifetime before the guard lets the job start. Packets that rely on a grant need a matching set element even on an established connection. The owner's general allow rules continue to apply after a grant expires.
+The worker inserts the cgroup ID, destination address and port into a timed kernel set for TCP or UDP. It computes a conservative launch deadline using the boot clock sampled before insertion and the smaller of the requested duration and the kernel readback. The worker, client and waiting process check this deadline. A scheduling delay between the final check and exec is still possible. The kernel enforces the actual packet deadline. Packets that rely on a grant need a matching set element even on an established connection. The owner's general allow rules continue to apply after a grant expires.
 
 The guard attempts early removal on job exit and may stop a job that runs past the deadline. Expiry follows the kernel clock. Restoring a VM snapshot can affect that clock and the grant state. This client accepts no DNS names, wildcard grants or root jobs.
 
@@ -241,7 +245,7 @@ sudo /usr/local/sbin/lock-guard identity
 | Compilation failure or missing feature | Check the kernel, nft version, owner rules and system restrictions. Never fall back to an unowned table. |
 | Lost ownership, socket mismatch or missing worker receipt | Disconnect the network externally, preserve the logs and recover through a trusted boot. Avoid restarting the socket to regain ownership on a live system. |
 | Failure after table creation | A persistent table may remain without an owner. The guard leaves it in place. Keep the network isolated and use the recovery console. |
-| Interrupted `stage` | The policy and revision record are each replaced atomically, in separate operations. Restore the signed package matching the digest in the last trusted record from your external backup. If you cannot verify the pair, restore the entire test snapshot in isolation. |
+| Interrupted `stage` | Keep the network isolated. Compare the signed package against independent records. Retry `check` and `stage` with the same package if the policy was written but the ledger was interrupted. For an existing revision the guard verifies the saved predecessor against the ledger and checks the successor again. Boot never uses that backup. If verification fails, restore a matching backup in isolation. |
 
 Closing the last reference to the socket releases ownership even if the table remains. Avoid stopping or restarting the socket unit during routine maintenance. Never flush the entire firewall. If boot fails, isolate the network externally and start from trusted recovery media. Save every affected file before attempting repairs. Restore a matching set of rules, revision record, key and program, or restore the clean pre-test snapshot. A snapshot may restore stale revisions. Check the latest independent record before reconnecting.
 
@@ -253,6 +257,7 @@ For normal removal, sign and stage a disable revision, complete that boot and co
 | `/usr/local/sbin/lock-guard` and `/usr/local/lib/lock-guard/` | Symlink, executable, modules and engine |
 | `/etc/systemd/system/lock-guard{.socket,.service,-boot.service}` | Three system units |
 | `/etc/lock-guard/identity.json` and `/etc/lock-guard/next.json` | Enrollment identity and next-boot package |
+| `/etc/lock-guard/previous.json` | Last signed predecessor retained for interrupted staging only |
 | `/var/lib/lock-guard/head.json` | Revision number and digests of the message and compiled policy |
 | `/run/lock-guard/` and `/run/lock-guard-ready/` | Boot state, worker receipts, consumed approvals and job launch gates |
 

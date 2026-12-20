@@ -4,6 +4,7 @@ from pathlib import Path
 import resource
 import runpy
 import signal
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -61,40 +62,80 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b'OK subprocess', result.stdout)
         self.assertIn(b'OK CLI filter marker', result.stdout)
+        self.assertIn(b'OK deny AF_INET\n', result.stdout)
         self.assertIn(b'OK deny AF_INET6', result.stdout)
 
-    def test_ipv4_only_in_app_and_child(self):
-        result = launch('python3', '-IS', '-c', '''
-import errno, os, socket
+    def test_network_modes_in_app_and_child(self):
+        code = '''
+import errno, os, socket, sys
+mode = sys.argv[1]
 def check():
+    if mode != 'host' and open('/etc/resolv.conf', 'rb').read():
+        raise SystemExit('host DNS exposed')
+    a, b = socket.socketpair()
+    with a, b:
+        a.sendall(b'X')
+        if b.recv(1) != b'X':
+            raise SystemExit('IPC failed')
     for kind, proto in ((socket.SOCK_STREAM, socket.IPPROTO_TCP),
                         (socket.SOCK_DGRAM, socket.IPPROTO_UDP)):
         for protocol in (0, proto):
-            with socket.socket(socket.AF_INET, kind, protocol) as sock:
-                sock.bind(('127.0.0.1', 0))
-            try:
-                socket.socket(socket.AF_INET6, kind, protocol)
-            except OSError as exc:
-                if exc.errno != errno.EPERM:
-                    raise
-            else:
-                raise SystemExit('unexpected IPv6 socket')
+            for family in (socket.AF_INET, socket.AF_INET6):
+                allow = family == socket.AF_INET and mode != 'offline'
+                try:
+                    sock = socket.socket(family, kind, protocol)
+                except OSError as exc:
+                    if allow or exc.errno != errno.EPERM:
+                        raise
+                else:
+                    with sock:
+                        if not allow:
+                            raise SystemExit('unexpected IP socket')
+                        sock.bind(('127.0.0.1', 0))
 check()
 pid = os.fork()
 if not pid:
     check()
     os._exit(0)
 raise SystemExit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
-''')
+'''
+        for mode in ('offline', 'loopback', 'host'):
+            with self.subTest(mode=mode):
+                options = [] if mode == 'offline' else ['--network', mode]
+                result = launch(*options, 'python3', '-IS', '-c', code, mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_private_loopback_is_separate(self):
+        # The same listener address is available only in a different netns.
+        with socket.socket() as host:
+            host.bind(('127.0.0.1', 0))
+            host.listen(1)
+            result = launch('--network', 'loopback', 'python3', '-IS', '-c', '''
+import socket, sys
+with socket.socket() as server:
+    server.bind(('127.0.0.1', int(sys.argv[1])))
+    server.listen(1)
+    server.settimeout(2)
+    with socket.create_connection(server.getsockname(), timeout=2) as client, server.accept()[0] as peer:
+        client.sendall(b'X')
+        peer.settimeout(2)
+        if peer.recv(1) != b'X':
+            raise SystemExit(1)
+''', str(host.getsockname()[1]))
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_wrong_mode_filter_stops_before_exec(self):
+    def test_conflicting_network_options_fail_before_launch(self):
+        self.assert_refused(b'specify --network only once',
+                            '--network', 'offline', '--network', 'host', 'true')
+        self.assert_refused(b'use sandbox --network host', 'allow-network', '--preview')
+
+    def assert_filter_refused(self, gui, network):
         box = runpy.run_path(str(SANDBOX))
         argv, fds = box['build'](['/usr/bin/echo', 'unexpected'], [])
         try:
-            gui_filter = box['seccomp'](True)
-            fds.append(gui_filter)
-            argv[argv.index('--seccomp') + 1] = str(gui_filter)
+            self.assertIn('--unshare-net', argv)
+            fds.append(box['seccomp'](gui, network))
+            argv[argv.index('--seccomp') + 1] = str(fds[-1])
             result = subprocess.run(argv, pass_fds=fds, stdin=subprocess.DEVNULL,
                                     cwd='/', env={'LANG': 'C'}, capture_output=True,
                                     preexec_fn=box['prepare_child'], timeout=10)
@@ -104,6 +145,12 @@ raise SystemExit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'incomplete confinement', result.stderr)
         self.assertEqual(result.stdout, b'')
+
+    def test_offline_boot_rejects_online_filter(self):
+        self.assert_filter_refused(False, 'host')
+
+    def test_wrong_mode_filter_stops_before_exec(self):
+        self.assert_filter_refused(True, 'offline')
 
     def test_tighter_inherited_limit(self):
         def tighten():

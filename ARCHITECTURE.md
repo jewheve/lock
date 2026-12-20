@@ -6,31 +6,23 @@ The project targets IPv4 only. The [IPv6 policy](NETWORK-GUARD.md#ipv6-policy) d
 
 **`lock-guard` is the only network guard.** It owns the [host policy](NETWORK-GUARD.md) and the grant lifecycle. The client submits requests through the guard's fixed `run` command. The guard and sandbox work independently.
 
-- [`sandbox`](sandbox) confines one program and its children. Under the adopted design, each job starts without Internet or LAN access. The user can opt into either or both for that job without changing the host firewall.
+- [`sandbox`](sandbox) confines one program and its children. Each job starts offline. The user can request private loopback or shared host IPv4 without changing firewall rules.
 - The network guard enforces the [host defaults](NETWORK-GUARD.md#planned-host-policy) for Internet, LAN and host loopback, including for jobs outside the sandbox. The guard owns firewall changes and validates exceptions. It can enforce its policy without a grant client.
 - [`allow-network`](allow-network) requests a signed, time-limited exception for one job. The client must refuse to launch that job if the guard is inactive or cannot verify its policy. The client can preview a request offline. Signing happens separately on the trusted signer.
 
-**When combined, both policies must permit a connection.** Under the default host policy, a LAN-only sandbox with an Internet-only grant gets neither. If the sandbox detects that a required grant is missing, it should direct the user to `allow-network`. Detection is only a hint. It must never authorize traffic, widen a request or silently invoke the other tool.
+**When combined, both policies must permit a connection.** A grant adds no connectivity to an offline sandbox. Separate LAN and Internet controls remain planned. If the sandbox detects that a required grant is missing, it should direct the user to `allow-network`. Detection is only a hint. It must never authorize traffic, widen a request or silently invoke the other tool.
 
 ## Loopback policy
 
-**Decision adopted, implementation pending.** Outside `sandbox`, the guard will allow IPv4 host loopback (`lo`) by default for ordinary users and root alike. Inside `sandbox`, the default job will have no IP access, even to its own private loopback.
-
-| Sandbox policy | Private loopback | Host loopback | Internet and LAN |
+| Sandbox option | Network namespace | New IP sockets | Host DNS servers |
 | --- | --- | --- | --- |
-| Default, no network | Blocked | Blocked | Blocked |
-| Private loopback only | Allowed within the job | Blocked | Blocked |
-| Internet, LAN or both | Allowed within the job | Blocked | Only the requested scope, subject to host policy |
+| `--network offline` (default) | Private | Denied | Hidden |
+| `--network loopback` | Private | IPv4 loopback only | Hidden |
+| `--network host` | Host | IPv4 TCP and UDP under host policy | Up to three IPv4 addresses |
 
-Host loopback always requires a separate, explicit exception for that job. The exception alone grants no Internet or LAN access. Outside the sandbox, an untrusted program may still reach a local service that forwards requests. Such services should check which clients may use them.
+[Bubblewrap configures private loopback](https://github.com/containers/bubblewrap/blob/v0.12.0/network.c#L137) when it creates a new network namespace. The launcher also denies IP socket creation with seccomp in offline mode and probes both families before exec. Local Unix stream socket pairs still work. If setup fails there is no fallback to host networking.
 
-### Enforcing the offline default
-
-Keep a private network namespace for each offline job. Let [Bubblewrap configure its private `lo`](https://github.com/containers/bubblewrap/blob/v0.12.0/network.c#L137) as usual. In `sandbox`, use seccomp to deny creation of `AF_INET` and `AF_INET6` sockets by the program and its children. This reduces the kernel networking code available to a job that needs no IP connectivity.
-
-Keep the local Unix socket pairs needed for IPC. Prevent the job from inheriting or receiving open IP sockets, since a socket creation filter cannot revoke an existing descriptor. If the launcher cannot enforce the requested isolation, it must stop before starting the program.
-
-**Current behavior differs.** The guard blocks IPv6 in both directions and its sample policy allows IPv4 loopback. The sandbox blocks IPv6 socket creation. It shares the host network namespace and can reach IPv4 listeners when the host firewall permits it.
+A filter on socket creation cannot revoke an existing descriptor. The CLI closes unrelated descriptors and blocks creation of Unix sockets. GUI mode deliberately exposes a Wayland socket. Its peer may pass descriptors and must be trusted. Host mode currently includes host loopback if permitted by the firewall. Independent host-loopback exceptions and LAN/Internet selection remain future work.
 
 ## Sandbox threat model
 
@@ -70,8 +62,8 @@ The [fixed engine](guard/engine.nft) and signed owner policy govern the host net
 ### How a grant works
 
 1. `allow-network` parses the [request](README.md#preview-a-network-grant-without-privileges). A preview ends locally. A live request replaces the client process with the installed `lock-guard run` command, using local administrative authentication when needed.
-2. The guard verifies its status and starts a waiting service for the non-root account. The trusted signer reviews the job's arguments, executable digest, identity, cgroup, endpoint, lifetime, host, boot and policy. For a sandboxed job, the digest covers the sandbox launcher.
-3. The guard worker verifies the signed approval, consumes it once and inserts a timed element into the TCP or UDP set. The guard opens the launch gate only after readback and another cgroup check. The runner rechecks identity and executable content before execution.
+2. The guard verifies its status and starts a waiting service for the non-root account. The trusted signer reviews the job's arguments, working directory, resolved executable path, digest, identity, cgroup, endpoint, lifetime, host, boot and policy. For a sandboxed job, the digest covers the sandbox launcher.
+3. The guard worker verifies the signed approval, consumes it once and inserts a timed element into the TCP or UDP set. The guard opens the launch gate only after readback and another cgroup check. The runner rechecks identity and hashes the same descriptor it executes. It checks a conservative boot-clock deadline again after hashing. Script interpreters require a readable descriptor across exec.
 4. The guard requests early removal on exit. Kernel expiry limits the exception if cleanup fails. No request installs the baseline, changes forwarding or starts an inactive guard.
 
 ## What remains for Goal 2
@@ -97,7 +89,7 @@ flowchart TD
 - **Keep the socket in the relay.** Allow application egress only from the protected relay role. Isolate the job from inherited sockets, shared proxies and other jobs' streams. Accept only the signed numeric IPv4 address and TCP port. Reject DNS names, UDP and broader requests.
 - **Revoke.** Close both ends on exit, withdrawal, expiry or network change. Invalidate grants before traffic resumes after sleep. Enforcing a hard deadline if the relay stalls requires independent packet enforcement.
 
-[The loopback experiment](tests/test_1.py) adds a test-only seccomp filter, exchanges four bytes each way and checks closure at both ends. Its timer starts after the reply. It leaves signed approval, a stalled relay and host-root resistance untested.
+[The loopback experiment](tests/test_1.py) uses the default offline sandbox, exchanges four bytes each way and checks closure at both ends. Its timer starts after the reply. It leaves signed approval, a stalled relay and host-root resistance untested.
 
 ## Proposed boot policy
 
@@ -144,8 +136,8 @@ Use a [disposable VM with console recovery](README.md#network-lab-procedure). Co
 | Policy composition, planned | Under the default host policy, a LAN-only sandbox and an Internet-only grant permit no off-host connection. Ending the grant leaves the guard active. |
 | Independent host settings, planned | Check all eight combinations of Internet, LAN and host loopback permissions without grants. Changing one choice leaves both others unchanged for ordinary and root jobs. |
 | Host loopback, planned | With the default guard policy and no grants, ordinary and root jobs outside the sandbox can reach host loopback listeners. Internet and LAN traffic stays blocked. |
-| Offline sandbox, planned | The job and its children cannot create IPv4 or IPv6 TCP or UDP sockets, even with private `lo` up. No open IP socket reaches them through inheritance or descriptor passing. Local Unix socket pairs still work. |
-| Private loopback only, planned | Two processes in one job can communicate over private loopback. They cannot reach another job's listener, the host, the LAN or the Internet. |
+| Offline CLI sandbox | The job and its children cannot create IPv4 or IPv6 TCP or UDP sockets, even with private `lo` up. No open IP socket reaches them through inheritance or descriptor passing. Local Unix socket pairs still work. |
+| Private loopback only | Two processes in one job can communicate over private loopback. They cannot reach another job's listener, the host, the LAN or the Internet. |
 | Host loopback exception, planned | Host listeners on `127.0.0.1` and `::1` stay inaccessible even with Internet or LAN access. An explicit exception permits `127.0.0.1` for that job alone. `::1` remains blocked. Repeat with the guard on and off. |
 | Goal 2, planned | An unauthorized root attempt to edit or disable the guard fails. The rules remain intact, the listener sees no traffic, and a subsequent approved grant still works. Authorized recovery succeeds. |
 | Relay proposal | Replays and cross-job reuse fail. An open stream stops on withdrawal, expiry, relay failure or link change. No traffic resumes under an old grant. |
