@@ -1,10 +1,25 @@
 # Test 2 validation record
 
+## Signed job v2 and sandbox retest
+
+20 December 2026 · [Tested revision](https://github.com/jewheve/lock/commit/c78464af8fa97c5bf74a3ba0f582b3b1b74cb80d3201dde80eb784488f23821d) · [Regression tests](https://github.com/jewheve/lock/actions/runs/50633352753) · [Isolated labs](https://github.com/jewheve/lock/actions/runs/50633352740/job/156236967953) · [Guest boots](https://github.com/jewheve/lock/actions/runs/50633352740/job/156236968279)
+
+The regression workflow passed 95 tests. The one skipped test required a host Python interpreter with an active x86 shadow stack. Its behavior inside the sandbox remains unverified. The CLI tests covered offline mode, private IPv4 loopback and explicit host access. Offline guard tests included a delayed launch, a changed executable and an interrupted policy update. The offline tests simulate these failure conditions.
+
+| Environment | Observations |
+| --- | --- |
+| Ubuntu 26.04 x86-64, Linux 7.0.0-1024-azure, nftables 1.1.6, Python 3.14.4 | All six control edits succeeded and all six protected edits failed. Outbound TCP data stopped at expiry. UDP revocation took effect. IPv6 input, output, tracked replies and local `::1` were blocked before, during and after the IPv4 grant. |
+| Disconnected Debian 13 guest, Linux 6.12.117+deb13-amd64, systemd 257.13, nftables 1.1.3 | All four boots passed. Interrupting approval stopped the waiting unit and preserved ownership. Two overlapping signed jobs for UID 1200 used distinct cgroups and ports. Ending the second job left the first grant usable. Missing policy blocked networkd. A signed disable allowed startup without a guard. |
+
+The guest reported policy digest `c2fa463461dc4cf089838168adc242ddb0440ed0dbaf6212c90d7bb699d1476a`. Both labs reported compiled digest `39b72369c9b6c6e82f2b0376f7720bc58b954c86fa5f3cadeaed85990a8d2a9f`. These are application-level observations in disposable VMs. The [remaining gates](#remaining-release-gates) still apply.
+
+## Earlier baseline
+
 20 December 2026 · [Tested revision](https://github.com/jewheve/lock/commit/1a007c37ba423e94692ba7f65f99dd2abc47be9dc591d68c61b895b6b4b4ab05) · [Run 50617308342](https://github.com/jewheve/lock/actions/runs/50617308342) · [Release gates](ACCEPTANCE.md)
 
 **Direct table protection passed in the tested namespace.** A separate UID 0 process with effective `CAP_NET_ADMIN` and a full UID mapping could modify an unowned control table. The kernel denied the same six changes to the owned table. This result assumes a trusted kernel, trusted startup and exclusive custody of the owner socket. Deployment on sensitive systems remains blocked.
 
-## Direct administration
+### Direct administration
 
 [Isolated lab log](https://github.com/jewheve/lock/actions/runs/50617308342/job/156186889848) · [Test 2](../tests/test_2.py) · [Ownership lab](tests/netns_lab.py) · [Forwarding policy](examples/forward.nft)
 
@@ -24,11 +39,11 @@ The GitHub-hosted Ubuntu 26.04 VM used Linux 7.0.0-1021-aws x86_64, nftables 1.1
 - The owner could still add, revoke and expire timed entries. The ownership test uses a synthetic cgroup ID. Closing the last descriptor removed ownership while retaining the table. This is the end of the tested protection.
 - [An earlier run of the same ownership test](https://github.com/jewheve/lock/actions/runs/50616621942/job/156184754430) on revision `9c74085` recorded the same compiled digest and verdicts with owner port ID 2281.
 
-## Packet observations
+### Packet observations
 
 [The traffic lab](tests/traffic_lab.py) connected two private network namespaces by a veth pair. The peer received TCP replies on a connection established before activation and on a new inbound connection. It received UDP only after a grant, on the approved port, until revocation. It stopped receiving new outbound TCP payload after expiry while both inbound connections still worked. These are application-level observations with finite timeouts. Actual SSH sessions and independent packet captures remain outstanding.
 
-## Installed guard on Debian 13
+### Installed guard on Debian 13
 
 [Guest log](https://github.com/jewheve/lock/actions/runs/50617308342/job/156186889556) · [VM builder](tests/boot_lab.sh) · [Guest checks](tests/boot_guest.py)
 
@@ -47,7 +62,7 @@ On boot 2 the policy digest was `42412c03e5dfbad0eff492124e14bc50623f8e3df74761f
 
 **When the operator stopped the owner socket** at the end of the VM trial, status and a new request both failed and the socket stayed inactive. Refusing requests after losing the socket does not preserve table ownership. Protecting the manager and socket from untrusted administrators remains a deployment requirement.
 
-## Offline regression checks
+### Offline regression checks
 
 The final trial passed 49 guard tests and the C header assertions both locally and on the hosted runner. The 42 original tests passed locally as an ordinary user. The new launch test failed on the original undefined `ENV` and passed after the switch to `p.ENV`. It intercepts `execve` and verifies the exact environment and arguments. The rejection cases cover changed executable content and a wrong cgroup. Staged unit verification also passed with systemd 257 and the networkd drop-in.
 
@@ -57,9 +72,9 @@ The final trial passed 49 guard tests and the C header assertions both locally a
 | --- | --- | --- |
 | A and B | Offline regression, staging, isolated native compilation and round trip | Repeat against the exact target build and its negative cases. |
 | C | Direct ownership behavior passed on the hosted VM | Retain the log and have a second reviewer reproduce it on the target. |
-| D | Worker exit, idle, reload and manager re-exec | Exercise interrupted workers and signals during admission. |
-| E | IPv4 TCP and UDP, controlled forwarding and root denial | Test IPv4 SSH and alternate IPv4 loopback and LAN policies. Verify IPv6 denial in both directions with external capture and check `::1` locally. |
-| F | Signed admission and separate packet expiry checks | Exercise simultaneous signed admissions, interrupted launch and replay on an installed system. |
+| D | Worker exit, idle, reload, manager re-exec and launcher cancellation | Exercise interruption of the worker itself during admission. |
+| E | IPv4 TCP and UDP, controlled forwarding, root denial and IPv6 denial including `::1` | Test IPv4 SSH and alternate IPv4 loopback and LAN policies. Verify traffic with independent capture. |
+| F | Overlapping grants for one UID, interruption before approval and separate packet expiry checks | Exercise simultaneous submission, interruption after approval and replay on an installed system. |
 | G | Missing package, networkd dependency and signed disable | Verify the boot chain, external signer, offline recovery, anti-rollback state and mandatory controls on privileged processes. |
 | H | Hosted Linux VMs and a Debian guest | Validate actual VM and firewall managers on a physical test host. Record separate SELinux and AppArmor results. |
 
