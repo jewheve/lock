@@ -1,5 +1,21 @@
 # Test 2 validation record
 
+## Launcher cancellation before and after approval
+
+20 December 2026 · [Tested revision](https://github.com/jewheve/lock/commit/123b6a2989636b644e5669772c5fb715d664965c5fbac387ed9073f6bf9dc7d5) · [Guest log](https://github.com/jewheve/lock/actions/runs/50660581129/job/156322219265) · [Isolated labs](https://github.com/jewheve/lock/actions/runs/50660581129/job/156322219075) · [Regression tests](https://github.com/jewheve/lock/actions/runs/50660581161)
+
+The disconnected Debian 13 guest completed four boots on Linux `6.12.117+deb13-amd64`, systemd 257.13, nftables 1.1.3 and Bubblewrap 0.12.0. On boot 2 the lab sent each signal directly to the installed launcher, once while waiting for approval and once during a signed sandbox job.
+
+| Signal | Exit code in both trials | Waiting for approval | Active TCP grant |
+| --- | --- | --- | --- |
+| `SIGINT` | 130 | Unit stopped | Removed before expiry |
+| `SIGTERM` | 143 | Unit stopped | Removed before expiry |
+| `SIGHUP` | 129 | Unit stopped | Removed before expiry |
+
+All six trials left the unit inactive, the cgroup empty or absent, the launch gate absent and guard status unchanged. Each active trial observed one TCP grant before cancellation and zero afterwards within the 90-second lifetime. The signed policy digest was `649faf8d3ab2195999b3eff895723f5cc845544150cb43be9f6e016680669038`.
+
+Codex reviewed the logs. Regression tests recorded 128 passes and one skip for an inactive Python shadow stack. The guest used direct signals and TCP set readback. Actual terminal loss, worker interruption during admission and independent TCP capture remain unverified.
+
 ## Cancelling a signed sandbox job
 
 20 December 2026 · [Tested revision](https://github.com/jewheve/lock/commit/c39c437a8952f2d5533ed9000ce2b1f74a7aa218d4d71af46e30628522935b2f) · [Guest log](https://github.com/jewheve/lock/actions/runs/50647323572/job/156280780819) · [Isolated labs](https://github.com/jewheve/lock/actions/runs/50647323572/job/156280780319) · [Regression tests](https://github.com/jewheve/lock/actions/runs/50647323583)
