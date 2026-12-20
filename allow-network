@@ -73,8 +73,11 @@ def request(argv):
     cwd = a.cwd if hasattr(a, 'cwd') else os.getcwd()
     if not os.path.isabs(cwd) or '..' in cwd.split('/'):
         parser.error('use an absolute job directory without ..')
+    # The final signed frame includes host and cgroup data known only to the guard.
     if len(command) > 128:
         parser.error('at most 128 arguments including the executable')
+    if len(json.dumps([cwd, command], separators=(',', ':'))) >= 3000:
+        parser.error('arguments exceed terminal frame')
     return a.preview, dict(user=user, ip=str(ip), port=a.port, proto=getattr(a, 'proto', 'tcp'),
                            seconds=seconds, cwd=cwd, argv=command)
 

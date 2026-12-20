@@ -1,6 +1,7 @@
 """Real unprivileged launches. Run on a Linux host with user namespaces."""
 import os
 from pathlib import Path
+import platform
 import resource
 import runpy
 import signal
@@ -70,8 +71,9 @@ class SandboxTests(unittest.TestCase):
 import errno, os, socket, sys
 mode = sys.argv[1]
 def check():
-    if mode != 'host' and open('/etc/resolv.conf', 'rb').read():
-        raise SystemExit('host DNS exposed')
+    with open('/etc/resolv.conf', 'rb') as resolvers:
+        if mode != 'host' and resolvers.read():
+            raise SystemExit('host DNS exposed')
     a, b = socket.socketpair()
     with a, b:
         a.sendall(b'X')
@@ -104,6 +106,36 @@ raise SystemExit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
                 options = [] if mode == 'offline' else ['--network', mode]
                 result = launch(*options, 'python3', '-IS', '-c', code, mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(platform.machine() == 'x86_64', 'SHSTK requires x86-64')
+    def test_shadow_stack_when_enabled(self):
+        # Query the actual thread state. An ELF note or CPU flag alone is insufficient.
+        probe = """
+import ctypes, errno, threading
+libc = ctypes.CDLL(None, use_errno=True)
+def enabled():
+    mask = ctypes.c_ulong()
+    if libc.arch_prctl(0x5005, ctypes.byref(mask)) != 0:  # ARCH_SHSTK_STATUS
+        err = ctypes.get_errno()
+        if err in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            return False
+        raise OSError(err, 'SHSTK status')
+    return bool(mask.value & 1)
+states = [enabled()]
+thread = threading.Thread(target=lambda: states.append(enabled()))
+thread.start()
+thread.join()
+print(states)
+"""
+        baseline = subprocess.check_output(['/usr/bin/python3', '-IS', '-c', probe],
+                                           env={'LANG': 'C.UTF-8', 'PATH': '/usr/bin:/usr/sbin'},
+                                           timeout=10)
+        if baseline == b'[False, False]\n':
+            self.skipTest('host Python is not running with an active shadow stack')
+        self.assertEqual(baseline, b'[True, True]\n')
+        result = launch('/usr/bin/python3', '-IS', '-c', probe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, baseline)
 
     def test_private_loopback_is_separate(self):
         # The same listener address is available only in a different netns.

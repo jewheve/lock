@@ -70,6 +70,7 @@ class Requests(unittest.TestCase):
         for cwd in ('.', 'relative', '/home/../usr'):
             self.refuse(['--cwd', cwd, *LIVE], 'absolute job directory')
         self.refuse(['--preview', *ENDPOINT, '--', '/usr/bin/true', *['x'] * 128], '128 arguments')
+        self.refuse(['--preview', *LIVE, 'x' * 3000], 'arguments exceed terminal frame')
         self.main(['--cwd', '/home/alice/work', *LIVE])
         argv = self.exec.call_args.args[1]
         self.assertEqual(argv[argv.index('--cwd') + 1], '/home/alice/work')

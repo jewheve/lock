@@ -56,7 +56,7 @@ Only host mode imports IPv4 DNS servers. The launcher stops if namespace setup f
 
 ## Preview a network grant without privileges
 
-Preview one job as an ordinary user. The client prints JSON locally. It needs no running guard, signer or administrative privileges for a preview.
+Preview one job as an ordinary user. The client prints the intended request locally. The guard performs final validation of the executable, account and 3,000-byte signed challenge. It needs no running guard, signer or administrative privileges for a preview.
 
 ```sh
 ./allow-network --preview --ip 10.0.0.20 --port 8080 --proto tcp --seconds 20 -- /usr/bin/curl http://10.0.0.20:8080/
@@ -101,7 +101,7 @@ Run the following checks as an ordinary user **before** activating a guard. The 
 make -C guard test
 ```
 
-For a machine without Bubblewrap or merged `/usr`, run the input checks with `/usr/bin/python3 -IBS -m unittest discover -s tests -p test_sandbox.py -k SnapshotTests -v`. These checks exercise file copying, input limits and IPv4 resolver selection. Full sandbox verification still requires a supported Linux host.
+For a machine without Bubblewrap or merged `/usr`, run the input checks with `/usr/bin/python3 -IBS -m unittest discover -s tests -p test_sandbox.py -k SnapshotTests -v`. These checks exercise file copying, input limits and IPv4 resolver selection. Full sandbox verification still requires a supported Linux host. On x86-64, the shadow stack test checks the effective state in the main Python thread and a new thread on both sides of the sandbox. A skip means the host interpreter did not provide an enabled baseline. See [Linux shadow stack status](https://docs.kernel.org/arch/x86/shstk.html).
 
 | Tests | What they exercise |
 | --- | --- |

@@ -118,7 +118,11 @@ def cli(argv):
     elif a.command == 'status':
         output(r.submit('status'))
     elif a.command == 'run':
-        return r.run_job(a)
+        try:
+            return r.run_job(a)
+        except KeyboardInterrupt:
+            print('lock-guard job cancelled', file=sys.stderr)
+            return 130
 
 
 def main(argv):

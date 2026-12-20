@@ -1,10 +1,12 @@
 """Test 2 guest only. Four boots on a disposable disk, no external NIC or real keys."""
+from contextlib import contextmanager
 import errno
 import os
 from pathlib import Path
 import pty
 import select
 import shutil
+import signal
 import socket
 import subprocess as sp
 import sys
@@ -122,8 +124,93 @@ def check_paths():
     print('PASS FORWARD 443 allowed / 80 denied, local TCP 8080 denied for root and UID 1200')
 
 
+@contextmanager
+def challenge(status, port, argv):
+    # Each installed client gets a distinct controlling terminal and cgroup.
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(REQUEST, [REQUEST, '--user', 'labuser', '--ip', TARGET, '--port',
+                            str(port), '--seconds', '90', '--cwd', '/tmp', '--', *argv], p.ENV)
+    try:
+        output = b''
+        while b'Paste signature only > ' not in output:
+            need(select.select([fd], [], [], 50)[0], 'no approval prompt')
+            chunk = os.read(fd, 4096)
+            need(chunk and len(output) + len(chunk) <= 16384, 'invalid prompt')
+            output += chunk
+        msg = p.check_job(p.parse(p.decode(output.splitlines()[-2].decode())))
+        need(msg['argv'] == argv and msg['path'] == os.path.realpath(argv[0])
+             and msg['cwd'] == '/tmp' and msg['executable'] == p.sha(Path(msg['path']).read_bytes())
+             and (msg['uid'], msg['gid'], msg['ip'], msg['port'], msg['proto'], msg['seconds'])
+             == (1200, 1200, TARGET, port, 'tcp', 90)
+             and all(msg[k] == status[k] for k in ('boot', 'host', 'policy')), 'unexpected challenge')
+        yield pid, fd, msg
+    finally:
+        os.close(fd)
+
+
+def finish(pid, fd, on_active=None):
+    output = b''
+    while True:
+        need(select.select([fd], [], [], 60)[0], 'job failed to exit')
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+            break
+        if not chunk:
+            break
+        output += chunk
+        need(len(output) <= 32768, 'unexpected job output')
+        if on_active and b'LEASE ACTIVE' in output.splitlines():
+            on_active()
+            on_active = None
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), output
+
+
+def approve(fd, msg):
+    signature = p.sign(msg, Path('jobs'), p.JOB)['signature']
+    os.write(fd, (signature + '\n').encode())
+
+
+def interrupted_job(status):
+    with challenge(status, 8080, ['/usr/bin/true']) as (pid, fd, msg):
+        os.kill(pid, signal.SIGINT)
+        code, output = finish(pid, fd)
+        need(code == 130 and b'cancelled' in output, 'interrupted request did not cancel')
+        unit = msg['tag'] + '.service'
+        need(not active(unit), 'waiting job still active')
+        events = Path('/sys/fs/cgroup/system.slice') / unit / 'cgroup.events'
+        try:
+            need('populated 0' in events.read_text().splitlines(), 'waiting cgroup still populated')
+        except FileNotFoundError:
+            pass  # systemd already collected the transient cgroup.
+        need(not (Path('/run/lock-guard-ready') / msg['tag']).exists(), 'gate left open')
+        need(guard('status') == status, 'owner changed on interruption')
+    print('PASS interrupted approval stopped waiting job and preserved owner')
+
+
+def overlapping_job(status, first):
+    # The first job remains alive on 8080. A second grant covers 443 only.
+    code = """
+import subprocess, sys
+def probe(port):
+    return subprocess.check_output([sys.executable, '-IS', '-c', sys.argv[1], port], timeout=10).strip()
+if probe('443') != b'REACHED' or probe('8080') != b'DENIED':
+    sys.exit(1)
+print('SECOND OK')
+"""
+    with challenge(status, 443, ['/usr/bin/python3', '-IS', '-c', code, CLIENT]) as (pid, fd, msg):
+        need(msg['tag'] != first['tag'] and msg['cgroup'] != first['cgroup'], 'job identity reused')
+        approve(fd, msg)
+        result, output = finish(pid, fd)
+        need(result == 0 and b'SECOND OK' in output.splitlines() and b'cleanup unconfirmed' not in output,
+             'overlapping job or release failed')
+    print('PASS concurrent signed jobs used distinct cgroups and endpoint permissions')
+
+
 def approved_job(status):
-    # Drive the installed client through its real controlling terminal.
     checkpoint = Path('/run/test2-resume')
     need(not checkpoint.exists(), 'unexpected test checkpoint')
     # Bracket the concurrent probes with two successful deliveries. A dead
@@ -138,7 +225,7 @@ def request(port):
 if request(8080) != b'REACHED' or request(443) != b'DENIED':
     sys.exit(2)
 print('LEASE ACTIVE', flush=True)
-for _ in range(400):
+for _ in range(650):
     if os.path.exists('/run/test2-resume'):
         break
     time.sleep(0.1)
@@ -149,44 +236,18 @@ if request(8080) != b'REACHED':
 print('REACHED', flush=True)
 """
     argv = ['/usr/bin/python3', '-IS', '-c', workload, CLIENT]
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.execve(REQUEST, [REQUEST, '--user', 'labuser', '--ip', TARGET, '--port',
-                            '8080', '--seconds', '60', '--cwd', '/tmp', '--', *argv], p.ENV)
     try:
-        output = b''
-        while b'Paste signature only > ' not in output:
-            need(select.select([fd], [], [], 50)[0], 'no approval prompt')
-            chunk = os.read(fd, 4096)
-            need(chunk and len(output) < 16384, 'invalid prompt')
-            output += chunk
-        msg = p.check_job(p.parse(p.decode(output.splitlines()[-2].decode())))
-        need(msg['argv'] == argv and msg['path'] == os.path.realpath(argv[0])
-             and msg['cwd'] == '/tmp' and msg['executable'] == p.sha(Path(msg['path']).read_bytes())
-             and (msg['uid'], msg['gid'], msg['ip'], msg['port'], msg['proto'], msg['seconds'])
-             == (1200, 1200, TARGET, 8080, 'tcp', 60)
-             and all(msg[k] == status[k] for k in ('boot', 'host', 'policy')), 'unexpected challenge')
-        sig = p.sign(msg, Path('jobs'), p.JOB)['signature']
-        os.write(fd, (sig + '\n').encode())
-        output = b''
-        while True:
-            need(select.select([fd], [], [], 60)[0], 'job failed to exit')
-            try:
-                chunk = os.read(fd, 4096)
-            except OSError as exc:
-                if exc.errno != errno.EIO:  # Linux PTY end of stream
-                    raise
-                break
-            if not chunk:
-                break
-            output += chunk
-            if b'LEASE ACTIVE' in output.splitlines() and not checkpoint.exists():
+        with challenge(status, 8080, argv) as (pid, fd, msg):
+            def while_active():
                 check_paths()
+                overlapping_job(status, msg)
                 checkpoint.touch(exist_ok=False)
-        need(os.waitpid(pid, 0)[1] == 0 and checkpoint.exists() and b'REACHED' in output.splitlines()
-             and b'cleanup unconfirmed' not in output, 'signed job or cleanup failed')
+
+            approve(fd, msg)
+            code, output = finish(pid, fd, while_active)
+            need(code == 0 and checkpoint.exists() and b'REACHED' in output.splitlines()
+                 and b'cleanup unconfirmed' not in output, 'signed job or cleanup failed')
     finally:
-        os.close(fd)
         checkpoint.unlink(missing_ok=True)
     print('PASS allow-network requested a signed job, child twice on 8080, wrong port denied, sibling UID 1200 and root denied during grant')
 
@@ -216,6 +277,7 @@ def exercise():
              or b'Permission denied' in attempt.stderr), 'unconfirmed administrative denial')
         need(guard('status') == status, 'changed after admin check')
         print('PASS installed guard denied direct root edit after re-exec')
+        interrupted_job(status)
         approved_job(status)
         check_paths()
         need(server.poll() is None and guard('status') == status, 'lost peer or owner')
