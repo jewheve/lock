@@ -38,7 +38,7 @@ Use [connection tracking direction](https://manpages.debian.org/trixie/nftables/
 
 ### Forwarding policy
 
-**Decision adopted, live verification pending.** The owner sets the `FORWARD` policy and rules. The standalone candidate covers only the forwarding chain the owner explicitly puts in its dedicated table. Other tables remain outside this guarantee. The guard preserves them as configured and rejects attempts to change, flush or disable them without the owner's approval, even from root. Host job grants never change forwarding.
+The owner selects the `FORWARD` policy. Table ownership covers the forwarding chain inside `inet lock_guard`. Rules in other tables remain under their own managers. In [Test 2](guard/VALIDATION.md), a separate UID 0 process could edit and flush the control chain. The protected chain rejected both operations. The grant mechanism adds timed elements used only by OUTPUT.
 
 **Acceptance tests for the standalone guard**
 
@@ -54,7 +54,7 @@ Assume an attacker controls an application and may gain host root. The kernel an
 
 **Goal 1 is future research.** Prevent deliberate bypass by host root, including requests delegated to another service.
 
-**Goal 2 is the current priority.** Enforce the selected policy even after a process gains root. Reject unauthorized attempts to edit, flush or disable the firewall, including commands already embedded in malware. Gaining root alone must neither expand nor revoke an existing grant. This protection against direct tampering is still pending.
+**Goal 2 is the current priority.** Enforce the selected policy even after a process gains root. Reject unauthorized attempts to edit, flush or disable the firewall, including commands already embedded in malware. Gaining root alone must neither expand nor revoke an existing grant. The standalone build has [limited evidence for direct changes](guard/VALIDATION.md). General host administration, secure boot, privilege transitions and key protection still require independent controls and tests.
 
 Under Goal 2, a reachable local proxy with its own grant may still forward traffic for another program. Services that forward requests need their own authorization checks.
 

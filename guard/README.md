@@ -1,6 +1,6 @@
 # lock network guard
 
-Experimental build for review, 20 December 2026. Start in a disposable VM with an independent console and a tested snapshot. **Kernel behavior, boot ordering and packet filtering still need live tests. Keep this build off remote servers and sensitive systems.** Blocking outbound traffic can disrupt DNS, DHCP, IPv6, updates and administrative access.
+Experimental build for review, 20 December 2026. Start in a disposable VM with an independent console and a tested snapshot. **Keep this build off remote servers and sensitive systems.** [Test 2](VALIDATION.md) covers specific lab configurations. Blocking outbound traffic can disrupt DNS, DHCP, IPv6, updates and administrative access.
 
 [Release gates](ACCEPTANCE.md) · [Test results](VALIDATION.md) · [Owner rules](guard.nft) · [Fixed rules](engine.nft) · [Optional forwarding example](examples/forward.nft) · [Implementation references](REFERENCES.md)
 
@@ -19,7 +19,7 @@ The guard manages one nftables table, `inet lock_guard`, in the system network n
 
 ### Security boundary
 
-While the socket retains ownership, the design aims to reject changes to the owned table from a second administrative socket, even if the caller has UID 0 or `CAP_NET_ADMIN`. This property still needs live verification.
+[Test 2](VALIDATION.md) exercised direct changes by a separate UID 0 process with effective `CAP_NET_ADMIN`. Six operations succeeded on a control copy and failed on the owned table. This depends on maintaining ownership of the Netfilter socket. Closing its last reference leaves a persistent table without that protection.
 
 An administrator who can replace the verifier or trusted keys, control PID 1, pass the socket to another process or change cgroup membership can undermine this design. Restrict those powers through independent system policy and review the boot path. This build includes no deployment-ready SELinux or AppArmor policy. It cannot guarantee protection against delegation to another service, routing changes or denial of service.
 
@@ -65,7 +65,7 @@ Review the code before running the kernel test. Run it only on an isolated test 
 sudo /usr/bin/python3 -IBS tests/netns_lab.py
 ```
 
-The test creates a network namespace in its own process and checks that it is distinct from the host and empty before invoking `nft`. Only inside that namespace does it exercise a ruleset flush with a control table, ownership transfer, last close, timed element insertion and removal. It configures no interfaces and starts no services. Exit code 77 means the test could not complete. Stop on any nonzero exit. This test does not exercise PID 1 or send packets.
+Test 2 requires UID 0 with the full UID mapping and effective `CAP_NET_ADMIN`. The test creates a network namespace in its own process and checks that it is distinct from the host and empty before invoking `nft`. Only inside that namespace does it exercise a ruleset flush with a control table, ownership transfer, last close, timed element insertion and removal. It configures no interfaces and starts no services. Exit code 77 means the test could not complete. Stop on any nonzero exit. This test does not exercise PID 1 or send packets.
 
 For the packet test, use a trusted local directory on the test machine. The test runs in a randomly named unit under `system.slice` and connects two new namespaces with a veth pair. Neither namespace connects to the host network. The test expects iproute2 at `/usr/sbin/ip`.
 
@@ -76,6 +76,8 @@ sudo systemd-run --unit="$unit.service" --slice=system.slice --service-type=exec
 ```
 
 The peer checks actual TCP and UDP delivery. Replies to both new and existing inbound connections must pass. UDP must fail before a grant, after revocation and on the wrong port. Outbound TCP data must stop when the grant expires. Test real SSH, client approval and worker exit separately. Stop if any check fails.
+
+The [Test 2 workflow](../.github/workflows/guard-test-2.yml) also builds a disconnected Debian guest for the installed guard. It checks a signed job, concurrent denial, networkd dependencies and signed disablement over four boots. See [reproduction instructions](VALIDATION.md#reproduce-and-review). The worker permits up to 32 starts per 10 seconds to accommodate short jobs. Each job normally requests status, admission and release. A failed owner check refuses the request before dispatch.
 
 ## 2. Create two keys on the owner's machine
 

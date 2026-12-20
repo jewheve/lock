@@ -1,13 +1,15 @@
 # lock
 
-The [standalone network guard](guard/README.md) is a separate local-lab candidate. Read the [test results](guard/VALIDATION.md) and [release gates](guard/ACCEPTANCE.md) before installing it. Keep it separate from the legacy lab.
+**Test 2** exercises the [standalone network guard](guard/README.md). On a disposable VM, a second UID 0 process with effective `CAP_NET_ADMIN` could change the control table. The owned table rejected the same six operations. [Results and limits](guard/VALIDATION.md) · [Test workflow](.github/workflows/guard-test-2.yml) · [Release gates](guard/ACCEPTANCE.md)
+
+Those results apply to direct table changes while the owner socket stays protected. The legacy lab below has a different security model. Keep the labs separate.
 
 The following instructions cover the two original experimental commands. Use `sandbox` to confine a program and `allow-network` to manage host network restrictions and temporary job grants. The [planned split](ARCHITECTURE.md#independent-tools) gives the guard and the grant client separate roles.
 
 | Tool | What it does | What to watch for |
 | --- | --- | --- |
 | [`sandbox`](#try-the-sandbox) | Confines a program and its children under an ordinary user account. It limits access to files, other processes and system calls. | It shares the host IP network. Programs can still reach services allowed by the host firewall, including loopback. |
-| [Network guard](NETWORK-GUARD.md) | Enforces a default-deny IP policy across the host network namespace, including jobs outside `sandbox`. | The combined lab remains available. The separate [guard](guard/README.md) still needs live verification. |
+| [Network guard](NETWORK-GUARD.md) | Enforces a default-deny IP policy across the host network namespace, including jobs outside `sandbox`. | The combined lab trusts host administrators. The [standalone build](guard/README.md) has separate tests. |
 | [`allow-network`](#preview-a-network-grant-without-privileges) | Requests temporary IPv4 access for one systemd job. | A live grant requires an active guard. The job keeps the account's usual file access unless you add `sandbox`. |
 | `allow-network … sandbox …` | Runs the sandbox inside the approved job. | The program can send anything it can read to a permitted destination. |
 
@@ -15,7 +17,7 @@ The following instructions cover the two original experimental commands. Use `sa
 
 **Planned [host policy](NETWORK-GUARD.md#planned-host-policy).** Internet, LAN and host loopback will have independent settings. The default will block Internet and LAN access and allow host loopback. [Sandboxed jobs](ARCHITECTURE.md#loopback-policy) will start with no IP access, including private loopback. Host loopback will require separate permission even with Internet or LAN access.
 
-**Today**, the active guard blocks IP loopback and the standalone sandbox shares the host network.
+**In the legacy lab**, the active guard blocks IP loopback and the standalone sandbox shares the host network.
 
 Both tools rely on the local kernel. Inside a VM their controls apply to the guest. If you cannot trust the guest, enforce network restrictions outside it as well.
 
