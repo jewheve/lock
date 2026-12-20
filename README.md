@@ -24,6 +24,8 @@ In [Test 2](tests/test_2.py), a separate root process with `CAP_NET_ADMIN` chang
 
 Independent [host settings](NETWORK-GUARD.md#planned-host-policy) for LAN, Internet and loopback are still under development. Protection against a fully privileged host administrator remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
 
+See the [roadmap](ROADMAP.md) for plans to add three sandbox isolation profiles and a guard package with installation checks.
+
 ## Try the sandbox
 
 Use `sandbox` when a program needs less access than your account has. For example, you can let it read a copy of one document while keeping the rest of your home directory private. Run it as an [ordinary user](ARCHITECTURE.md#sandbox-threat-model).
