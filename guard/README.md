@@ -189,6 +189,8 @@ Set up an unprivileged account named `alice` and an HTTP listener on the lab net
 
 Install matching signer, guard and client versions before requesting new grants. Finish old jobs before upgrading. The host policy and engine format are unchanged by the job protocol update. Approvals from earlier versions are rejected.
 
+`lock-guard sign`, `approve` and `run` reject duplicate options. The `run` command preserves repeated job arguments after `--`.
+
 The resolved executable and its parent directories must be owned by root and protected against group and other writes. The launcher hashes the open file as the job user and executes that descriptor. Native programs retain the requested invocation name. For a shebang script, Linux passes a descriptor path such as `/dev/fd/3` to the interpreter. The read-only script descriptor survives exec. Scripts that locate assets using their own file name may behave differently. The launcher never retries by path.
 
 ```sh
@@ -203,7 +205,7 @@ read -r POLICY
 ./lock-guard approve --host "$HOST" --policy "$POLICY" --key "$HOME/.ssh/lock-jobs"
 ```
 
-Review the fields and return only the signature within 150 seconds. Both `sign` and `approve` display the review and confirmation on the controlling terminal even when stdout is redirected. Standard output contains only the policy digest line or the job signature. The worker consumes the approval before modifying the set. If the outcome is unclear, investigate before making another request. The signing machine opens no general session and keeps its passphrase local.
+Review the fields, paste the signature alone on one line and press Enter within 150 seconds. Partial input does not extend the deadline. Both `sign` and `approve` display the review and confirmation on the controlling terminal even when stdout is redirected. Standard output contains only the policy digest line or the job signature. The worker consumes the approval before modifying the set. If the outcome is unclear, investigate before making another request. The signing machine opens no general session and keeps its passphrase local.
 
 The worker inserts the cgroup ID, destination address and port into a timed kernel set for TCP or UDP. It computes a conservative launch deadline using the boot clock sampled before insertion and the smaller of the requested duration and the kernel readback. The worker, client and waiting process check this deadline. A scheduling delay between the final check and exec is still possible. The kernel enforces the actual packet deadline. Packets that rely on a grant need a matching set element even on an established connection. The owner's general allow rules continue to apply after a grant expires.
 

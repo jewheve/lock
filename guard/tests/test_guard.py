@@ -2,9 +2,11 @@
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import configparser
 import errno
+import fcntl
 import io
 import os
 from pathlib import Path
+import resource
 import runpy
 import signal
 import socket
@@ -130,20 +132,63 @@ class JobCleanup(unittest.TestCase):
             self.assertEqual({s: signal.getsignal(s) for s in signals}, original)
 
     def test_wait_wakes_on_termination(self):
-        # Exercise a blocking wait in a separate interpreter.
+        # Simulate a parent that blocked SIGTERM before exec.
         code = """
 import os, signal, sys, threading
 sys.path.insert(0, sys.argv[1])
 import runtime as r
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 with r.job_signals() as (check, wait):
     threading.Timer(.1, os.kill, (os.getpid(), signal.SIGTERM)).start()
     try:
-        wait(os.pidfd_open(os.getpid()), 10)
+        wait(os.pidfd_open(os.getpid()), 2)
     except r.JobCancelled as exc:
-        sys.exit(0 if exc.args == (signal.SIGTERM,) else 1)
-    sys.exit(2)
+        if exc.args != (signal.SIGTERM,):
+            sys.exit(1)
+    else:
+        sys.exit(2)
+if signal.SIGTERM not in signal.pthread_sigmask(signal.SIG_BLOCK, set()):
+    sys.exit(3)
 """
         sp.run(['/usr/bin/python3', '-IBS', '-c', code, BASE], timeout=4, check=True)
+
+    @unittest.skipUnless(resource.getrlimit(resource.RLIMIT_NOFILE)[0] > 1024, 'low fd limit')
+    def test_wait_accepts_high_descriptors(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        high = fcntl.fcntl(reader, fcntl.F_DUPFD_CLOEXEC, 1024)
+        self.addCleanup(os.close, high)
+        with r.job_signals() as (_, wait):
+            self.assertFalse(wait(high, 0))
+            os.write(writer, b'x')
+            self.assertTrue(wait(high, 0.5))
+
+    def test_signature_fragments_share_one_deadline(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        os.write(writer, b'YW')
+        wait = Mock(side_effect=[True, False])
+        with patch.object(time, 'monotonic', side_effect=[1, 4]), \
+                self.assertRaisesRegex(ValueError, 'approval timeout'):
+            r.read_signature(reader, wait, 10)
+        self.assertEqual([c.args for c in wait.call_args_list], [(reader, 9), (reader, 6)])
+
+    def test_signature_requires_one_complete_bounded_line(self):
+        for data, expected in [(b'YWJj\n', 'YWJj'), (b'YWJj', None), (b'YWJj\nabc\n', None),
+                               (b'x' * 4096, None)]:
+            with self.subTest(size=len(data)), r.job_signals() as (_, wait):
+                reader, writer = os.pipe()
+                self.addCleanup(os.close, reader)
+                with os.fdopen(writer, 'wb') as stream:
+                    stream.write(data)
+                deadline = time.monotonic() + 1
+                if expected:
+                    self.assertEqual(r.read_signature(reader, wait, deadline), expected)
+                else:
+                    with self.assertRaises(ValueError):
+                        r.read_signature(reader, wait, deadline)
 
     def test_exited_helper_does_not_prove_job_stopped(self):
         proc = Mock()
@@ -220,6 +265,31 @@ with open(sys.argv[2], 'rb') as stream:
 
 
 class Scope(unittest.TestCase):
+    def test_ambiguous_options_stop_before_signing_or_preparation(self):
+        run = ['run', '--user', 'alice', '--ip', '192.0.2.1', '--port', '80', '--seconds', '10']
+        approve = ['approve', '--key', 'jobs', '--policy', 'a'*64, '--host', HOST]
+        sign = ['sign', '--key', 'admin', '--grants', 'jobs.pub', '--out', 'policy',
+                '--host', HOST, '--revision', '1', '--rules', 'rules']
+        signer = Mock()
+        with patch.object(r, 'prepare') as prepare, patch.object(r, 'run_job') as launch, \
+                patch.dict(cli.__globals__, policy_sign=signer, job_sign=signer):
+            for args in ([*run, '--seconds=7200'], [*run, '--proto', 'tcp', '--proto', 'udp'],
+                         [*approve, '--host', 'e'*32], [*sign, '--key', 'jobs'],
+                         [*sign, '--rules', 'other'], [*sign[:-2], '--disable', '--disable']):
+                with self.subTest(args=args), redirect_stderr(io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as exc:
+                        cli(args)
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn('duplicate option', err.getvalue())
+            prepare.assert_not_called()
+            signer.assert_not_called()
+            cli([*sign[:-2], '--disable'])
+            self.assertIs(signer.call_args.args[0].disable, True)
+            cli([*run, '--', '/usr/bin/echo', '--seconds', '20', '--seconds', '30'])
+            args = launch.call_args.args[0]
+            self.assertEqual((args.proto, args.seconds, args.cwd), ('tcp', 10, None))
+            self.assertEqual(args.argv, ['--', '/usr/bin/echo', '--seconds', '20', '--seconds', '30'])
+
     def test_unit_contract(self):
         def unit(name):
             cfg = configparser.ConfigParser(interpolation=None)
@@ -307,6 +377,16 @@ class Scope(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.parse(b'{"policy":{"port":80,"port":443}}')
 
+    def test_malformed_json(self):
+        for value in (b'NaN', b'-Infinity', b'Infinity', b'1e5000'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'JSON number'):
+                p.parse(b'{"at":' + value + b'}')
+        self.assertEqual(p.parse(b'{"at":1.25}'), {'at': 1.25})
+        # The decoder's recursion limit depends on the interpreter and stack.
+        with patch.object(p.json, 'loads', side_effect=RecursionError), \
+                self.assertRaisesRegex(ValueError, 'nesting'):
+            p.parse(b'[]')
+
     def test_refuse_non_owner_hooks(self):
         for hook in ('input', 'prerouting', 'postrouting', 'ingress', 'output'):
             doc = dump()
@@ -368,7 +448,7 @@ class Scope(unittest.TestCase):
     def test_job_bounds(self):
         for field, value in [('uid', 0), ('gid', 0), ('seconds', True), ('seconds', 9), ('port', 0),
                              ('seconds', 7201), ('ip','127.0.0.1'), ('ip','::1'), ('ip','::ffff:192.0.2.1'), ('ip','224.0.0.1'),
-                             ('port', 65536), ('proto','icmp'), ('argv', ['relative']), ('tag','../a'),
+                             ('port', 65536), ('proto','icmp'), ('argv', ['relative']), ('tag','../a'), ('tag', None),
                              ('cwd', 'relative'), ('cwd', '/a/../b'), ('path', 'relative'),
                              ('path', '/usr/bin/x\0'), ('domain', 'lock-job-v1'),
                              ('cgroup',0), ('issued',int(time.time())+90)]:
@@ -656,7 +736,7 @@ class Keys(unittest.TestCase):
             p.verify(forged, self.pubs['admin'], p.POLICY, self.d)
 
     def test_signer_input(self):
-        for value in ('dummy', self.pubs['admin'] + '\n' + self.pubs['grant'],
+        for value in (None, 123, 'dummy', self.pubs['admin'] + '\n' + self.pubs['grant'],
                       'ssh-ed25519 AAAA', 'sk-ssh-ed25519@openssh.com AAAA'):
             with self.assertRaises(ValueError):
                 p.keyline(value)

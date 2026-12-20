@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import pwd
 import secrets
-import select
+import selectors
 import signal
 import socket
 import stat
@@ -465,9 +465,13 @@ def job_signals():
 
     def wait(fd, timeout):
         check()
-        ready = select.select([wake, fd], [], [], timeout)[0]
+        # The terminal or pidfd can be above select()'s descriptor limit.
+        with selectors.PollSelector() as poll:
+            poll.register(wake, selectors.EVENT_READ)
+            poll.register(fd, selectors.EVENT_READ)
+            ready = poll.select(timeout)
         check()
-        return fd in ready
+        return any(key.fd == fd for key, _ in ready)
 
     with ExitStack() as stack:
         wake, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
@@ -475,10 +479,33 @@ def job_signals():
         stack.callback(os.close, writer)
         previous = signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
         stack.callback(signal.set_wakeup_fd, previous)
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        for sig in signals:
             prior = signal.signal(sig, record)
             stack.callback(signal.signal, sig, prior)
+        # The signal mask survives exec. Install all handlers before unblocking.
+        mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+        stack.callback(signal.pthread_sigmask, signal.SIG_SETMASK, mask)
         yield check, wait
+
+
+def read_signature(fd, wait, deadline):
+    # A readable terminal may only have part of a line. Never block waiting
+    # for the rest outside the cancellation and deadline checks.
+    os.set_blocking(fd, False)
+    line = bytearray()
+    while b'\n' not in line:
+        need(len(line) < 4096, 'signature line too long')
+        left = deadline - time.monotonic()
+        need(left > 0 and wait(fd, left), 'approval timeout')
+        try:
+            chunk = os.read(fd, 4096 - len(line))
+        except BlockingIOError:
+            continue
+        need(chunk, 'incomplete signature')
+        line.extend(chunk)
+    need(line.index(b'\n') == len(line) - 1, 'expected one signature line')
+    return line.decode('ascii').strip()
 
 
 def job_warning(*details):
@@ -574,17 +601,16 @@ def _run_job(args, check, wait):
         check()
         job.update(cgroup=ident, issued=int(time.time()))
         p.check_job(job)
-        start_time = time.monotonic()
+        approval_deadline = time.monotonic() + 150
         with open('/dev/tty', 'w', encoding='ascii') as tty:
             tty.write('Approve this challenge on a separate signer within 150 seconds.\n'
                       + p.b64(p.pack(job)) + '\nPaste signature only > ')
             tty.flush()
-        with open('/dev/tty', encoding='ascii') as tty:
-            need(wait(tty, 150), 'approval timeout')
-            signature = tty.readline(4096).strip()
+        with open('/dev/tty', 'rb', buffering=0) as tty:
+            signature = read_signature(tty.fileno(), wait, approval_deadline)
         p.decode(signature, 4096)
         p.check_job(job)
-        need(time.monotonic() - start_time < 150 and proc.poll() is None, 'stale approval')
+        need(time.monotonic() < approval_deadline and proc.poll() is None, 'stale approval')
         check()
         envelope = {'message': job, 'signature': signature}
         received = submit('grant', envelope)

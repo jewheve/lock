@@ -3,6 +3,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,7 +37,16 @@ def parse(data):
         obj = dict(pairs)
         need(len(pairs) == len(obj), 'duplicate JSON field')
         return obj
-    return json.loads(data, object_pairs_hook=unique)
+
+    def finite(raw):
+        value = float(raw)
+        need(math.isfinite(value), 'invalid JSON number')
+        return value
+
+    try:
+        return json.loads(data, object_pairs_hook=unique, parse_float=finite, parse_constant=finite)
+    except RecursionError as err:
+        raise ValueError('excessive JSON nesting') from err
 
 
 def sha(data):
@@ -61,6 +71,7 @@ def decode(text, limit=32768):
 
 
 def keyline(raw):
+    need(isinstance(raw, str), 'expected public key text')
     words = raw.strip().split()
     need(len(raw.strip().splitlines()) == 1 and len(words) >= 2 and words[0] == 'ssh-ed25519',
          'expected a single plain Ed25519 public key')
@@ -159,7 +170,7 @@ def check_job(m, now=None):
     fields(m, 'domain host boot policy tag cgroup uid gid cwd path argv executable ip port proto seconds issued')
     need(m['domain'] == JOB and token(m['host'], 32) and token(m['boot'], 32)
          and token(m['policy'], 64) and token(m['executable'], 64), 'bad job identity')
-    need(re.fullmatch(r'lg[0-9a-f]{32}', m['tag']), 'invalid unit')
+    need(isinstance(m['tag'], str) and re.fullmatch(r'lg[0-9a-f]{32}', m['tag']), 'invalid unit')
     for k, maximum in [('cgroup', 2**64-1), ('uid', 2**32-2), ('gid', 2**32-2),
                        ('port', 65535), ('seconds', 7200)]:
         need(type(m[k]) is int and 1 <= m[k] <= maximum, 'invalid ' + k)
