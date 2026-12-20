@@ -38,9 +38,9 @@ The launcher rejects root. Before starting the program, it checks that the user 
 
 Assume an attacker can run code as host root (UID 0 in the initial user namespace). The owner controls a separate signing key.
 
-**Goal 1 — Prevent deliberate bypass by host root (future research).** Even an attacker who knows the design must be unable to send traffic outside the host policy and its approved exceptions, directly or through another process. A local design assumes a trusted kernel and must protect its enforcement and boot paths.
+**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** Review the guard against this goal. The [guard's policy](NETWORK-GUARD.md#threat-model) applies equally to root. Under the default policy, Internet and LAN access require a temporary grant through `allow-network`. An unauthorized attempt to edit the rules, flush the firewall or turn off the guard must fail. A determined root attacker may still find an indirect way around the policy.
 
-**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** The [guard's policy](NETWORK-GUARD.md#threat-model) applies equally to root. Under the default policy, Internet and LAN access require a temporary grant through `allow-network`. An unauthorized attempt to edit the rules, flush the firewall or turn off the guard must fail. A determined root attacker may still find an indirect way around the policy.
+**Goal 1 — Prevent deliberate bypass by host root (adoption undecided).** This broader goal would require blocking traffic outside the policy and approved exceptions even when an attacker knows the design and acts through another process. A local design assumes a trusted kernel and must protect its enforcement and boot paths. I will [study its feasibility](#research-leads-for-goal-1) before deciding whether to adopt it.
 
 We chose Goal 2 because we expect it to address a large share of likely attacks at a lower cost to build and maintain than Goal 1. This is a judgment about the scenarios below. We haven't measured attack coverage.
 
@@ -49,7 +49,7 @@ We chose Goal 2 because we expect it to address a large share of likely attacks 
 | A compromised program tries to call home, then gains root and retries. | Block both attempts unless the job has a grant. |
 | Malware arrives with instructions to turn off the firewall before connecting. | Reject the change and keep blocking traffic. The malware needs no live operator to try this. |
 | A job gains root while it already has a permitted connection. | Keep the same destination, protocol and lifetime limits. A change of UID alone does not revoke the grant. |
-| An attacker persuades a service to send traffic outside the job's grant. | This indirect path may still work under Goal 2. Goal 1 must prevent it. |
+| An attacker persuades a service to send traffic outside the job's grant. | This indirect path may still work under Goal 2. Goal 1 would require blocking it. |
 
 Both goals limit where and when a job can communicate. A compromised job can still send malicious data over a permitted connection.
 
@@ -119,7 +119,7 @@ Start with a small SELinux module on top of Fedora's defaults to avoid maintaini
 
 Load enforcing profiles before evaluating [`lock_policy`](https://github.com/gregkh/linux/blob/v7.3.9/security/apparmor/lsm.c#L2032-L2039). The kernel [rejects profile loads, replacements and removals](https://github.com/gregkh/linux/blob/v7.3.9/security/apparmor/policy.c#L1004-L1016) until reboot. Tasks [outside profile coverage](https://docs.kernel.org/admin-guide/LSM/apparmor.html) remain unconfined.
 
-### What to test before adopting Goal 1
+### What to test when assessing Goal 1
 
 Both locks protect the loaded security policy. Neither locks nftables automatically. Test explicit access controls on the firewall and on the component that authorizes changes. Check whether host root can change routes, restart the loader, modify service definitions, open raw sockets, impersonate the relay or obtain unapproved forwarding through a shared service. Repeat after a distribution policy update and reboot. Record exceptions, broken services and recovery work to judge whether the design is affordable to maintain.
 
@@ -139,6 +139,6 @@ Use a [disposable VM with console recovery](README.md#network-lab-procedure). Co
 | Offline CLI sandbox | The job and its children cannot create IPv4 or IPv6 TCP or UDP sockets, even with private `lo` up. No open IP socket reaches them through inheritance or descriptor passing. Local Unix socket pairs still work. |
 | Private loopback only | Two processes in one job can communicate over private loopback. They cannot reach another job's listener, the host, the LAN or the Internet. |
 | Host loopback exception, planned | Host listeners on `127.0.0.1` and `::1` stay inaccessible even with Internet or LAN access. An explicit exception permits `127.0.0.1` for that job alone. `::1` remains blocked. Repeat with the guard on and off. |
-| Goal 2, planned | An unauthorized root attempt to edit or disable the guard fails. The rules remain intact, the listener sees no traffic, and a subsequent approved grant still works. Authorized recovery succeeds. |
+| Goal 2, full acceptance test pending | An unauthorized root attempt to edit or disable the guard fails. The rules remain intact, the listener sees no traffic, and a subsequent approved grant still works. Authorized recovery succeeds. |
 | Relay proposal | Replays and cross-job reuse fail. An open stream stops on withdrawal, expiry, relay failure or link change. No traffic resumes under an old grant. |
 | Boot proposal | Staging, service restarts and resume leave policy unchanged. Invalid, missing or rolled-back policy keeps networking disabled. A valid boot starts without grants. |

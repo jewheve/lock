@@ -18,11 +18,17 @@
 
 See [IPv6 enforcement by tool](NETWORK-GUARD.md#ipv6-policy) for the scope of each control. A grant leaves the program's file access unchanged. You can run `allow-network … -- sandbox --network host …` to combine restrictions. A program can send anything it can read to a permitted destination.
 
+## What if a process gains root?
+
+**[Goal 2](ARCHITECTURE.md#network-threat-model) is the current review standard.** A process that gains host root must still obey the network policy. Gaining root alone must neither expand nor revoke a grant. The guard must reject unauthorized direct attempts to edit or flush its rules or disable enforcement.
+
+**[Goal 1](ARCHITECTURE.md#research-leads-for-goal-1) is under consideration.** I will study whether the guard can also stop a determined root attacker from bypassing the policy indirectly, for example by asking another service to send traffic. Feasibility is still uncertain, and I have not decided whether to adopt Goal 1.
+
 ## What the tests establish
 
 In [Test 2](tests/test_2.py), a separate root process with `CAP_NET_ADMIN` changed a control table. The standalone guard's owned table rejected the same six operations. This result depends on protecting the owner socket, boot chain and service manager. Inside a VM the guard controls only the guest. See the [results and limits](guard/VALIDATION.md), [test workflow](.github/workflows/guard-test-2.yml) and [release gates](guard/ACCEPTANCE.md).
 
-Independent [host settings](NETWORK-GUARD.md#planned-host-policy) for LAN, Internet and loopback are still under development. Protection against a fully privileged host administrator remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
+Independent [host settings](NETWORK-GUARD.md#planned-host-policy) for LAN, Internet and loopback are still under development.
 
 See the [roadmap](ROADMAP.md) for plans to add three sandbox isolation profiles and a guard package with installation checks.
 

@@ -63,11 +63,11 @@ The owner selects the `FORWARD` policy. Table ownership covers the forwarding ch
 
 Assume an attacker controls an application and may gain host root. The kernel and the components enforcing policy must remain trustworthy. The owner keeps the signing key outside the attacker's control.
 
-**Goal 1 is future research.** Prevent deliberate bypass by host root, including requests delegated to another service.
-
-**Goal 2 is the current priority.** Enforce the selected policy even after a process gains root. Reject unauthorized attempts to edit, flush or disable the firewall, including commands already embedded in malware. Gaining root alone must neither expand nor revoke an existing grant. The standalone build has [limited evidence for direct changes](guard/VALIDATION.md). General host administration, secure boot, privilege transitions and key protection still require independent controls and tests.
+**Goal 2 is the adopted scope.** Enforce the selected policy even after a process gains root. Reject unauthorized attempts to edit, flush or disable the firewall, including commands already embedded in malware. Gaining root alone must neither expand nor revoke an existing grant. The standalone build has [limited evidence for direct changes](guard/VALIDATION.md). General host administration, secure boot, privilege transitions and key protection still require independent controls and tests.
 
 Under Goal 2, a reachable local proxy with its own grant may still forward traffic for another program. Services that forward requests need their own authorization checks.
+
+**Goal 1 remains undecided.** I will study whether the guard can prevent deliberate bypass by host root, including requests delegated to another service. This broader guarantee is outside the current acceptance criteria.
 
 Neither goal prevents a compromised job from sending sensitive data to an approved destination. File access, message contents and non-IP communication such as Unix sockets are outside the guard's scope. See the [attack scenarios](ARCHITECTURE.md#network-threat-model) and [research notes](ARCHITECTURE.md#research-leads-for-goal-1).
 
