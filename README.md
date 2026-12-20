@@ -49,7 +49,7 @@ The program can read the entire copy, including embedded metadata. It cannot edi
 
 ### Choose a network mode
 
-Put options before the program. Run `./sandbox --help` for all options.
+Put sandbox options before the program. Use `--network`, `--bundle` and `--seconds` at most once each. You can repeat `--file` and `--file-as`. Run `./sandbox --help` for all options.
 
 | Option | Network access |
 | --- | --- |
@@ -62,7 +62,8 @@ Only host mode imports the host's IPv4 DNS servers and CA bundle when available.
 <details>
 <summary>Runtime limits and experimental GUI support</summary>
 
-- The default time limit is 120 seconds. Set it with `--seconds`. Timeouts return 124. Combined output is limited to 16 MiB. Treat redirected output as untrusted.
+- The default time limit is 120 seconds. Set it with `--seconds` (1–3,600). Time spent waiting for an output pipe to drain counts toward this limit. Timeouts return 124.
+- Combined output is limited to 16 MiB. Treat redirected output as untrusted.
 - Standard input is `/dev/null`. The CLI has a private home and temporary storage. Some resource limits apply per process or user, so the job has no aggregate memory guarantee.
 - `--gui` requires Wayland and Landlock ABI 6 or newer. It exposes procfs and a Wayland peer that can pass file descriptors. Prefer the CLI for untrusted documents. Keep browser sandboxing enabled.
 - `--bundle` exposes a live, read-only vendor directory under `/opt`.

@@ -488,7 +488,7 @@ def prepare_child(gui=False):
 def error(msg):
     print('sandbox:',ascii(msg),file=sys.stderr)
 
-def display(fd,data,decoder=None,final=False):
+def display(fd,data,deadline,decoder=None,final=False):
     # Never forward an untrusted terminal control sequence to a real TTY.
     # A pipe or redirected file intentionally preserves the original bytes.
     if decoder is not None:
@@ -496,8 +496,21 @@ def display(fd,data,decoder=None,final=False):
         safe = ''.join(ch if ch.isprintable() or ch in ('\n','\t')
                        else ascii(ch)[1:-1] for ch in decoded)
         data = safe.encode('utf-8')
-    while data:
-        data = data[os.write(fd,data):]
+    pending = memoryview(data)
+    while pending:
+        try:
+            written = os.write(fd, pending)
+        except BlockingIOError:
+            # The caller may share this nonblocking pipe with other processes.
+            # Wait for space without changing its flags or extending the job.
+            with selectors.PollSelector() as output:
+                output.register(fd, selectors.EVENT_WRITE)
+                left = deadline - time.monotonic()
+                if left <= 0 or not output.select(left):
+                    raise TimeoutError
+            continue
+        check(written > 0, 'output write made no progress')
+        pending = pending[written:]
 
 def supervise(p,deadline):
     decoders = {fd: codecs.getincrementaldecoder('utf-8')('backslashreplace')
@@ -512,15 +525,13 @@ def supervise(p,deadline):
                 raise TimeoutError
             for key,_ in s.select(wait):
                 chunk = os.read(key.fd,32768)
-                if not chunk:
-                    display(key.data,b'',decoders.get(key.data),True)
-                    s.unregister(key.fd)
-                    continue
                 remaining -= len(chunk)
                 if remaining < 0:
                     error('output limit reached')
                     return 125
-                display(key.data,chunk,decoders.get(key.data))
+                display(key.data, chunk, deadline, decoders.get(key.data), final=not chunk)
+                if not chunk:
+                    s.unregister(key.fd)
         rc = p.wait(timeout=max(0,deadline-time.monotonic()))
         return rc if rc>=0 else 128-rc
 
@@ -612,11 +623,17 @@ if pid==0:
     os._exit(0)
 test(os.waitpid(pid,0)[1]==0,'subprocess')
 """
+
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        check(getattr(namespace, self.dest) is None, f'specify {option_string} only once')
+        setattr(namespace, self.dest, values)
+
 def main():
     parser=argparse.ArgumentParser(prog='sandbox',allow_abbrev=False,
                    formatter_class=argparse.RawDescriptionHelpFormatter,epilog=EXAMPLES)
     parser.add_argument('--check',action='store_true')
-    parser.add_argument('--network', choices=('offline', 'loopback', 'host'), action='append',
+    parser.add_argument('--network', choices=('offline', 'loopback', 'host'), action=Once,
                         help='default offline, private IPv4 loopback, or shared host IPv4')
     parser.add_argument('--gui',action='store_true',help='Wayland only, experimental')
     parser.add_argument('--file',action='append',default=[],type=default_input,
@@ -624,20 +641,23 @@ def main():
     parser.add_argument('--file-as',dest='file',action='append',nargs=2,metavar=('FILE','DEST'),
                         help='snapshot a file at an absolute path inside the sandbox')
     parser.add_argument('--exec-file',action='store_true',help='execute an explicit local snapshot in /in')
-    parser.add_argument('--bundle',help='read-only vendor directory under /opt')
-    parser.add_argument('--seconds',type=int,default=120)
+    parser.add_argument('--bundle',action=Once,help='read-only vendor directory under /opt')
+    parser.add_argument('--seconds',type=int,action=Once,
+                        help='wall time limit in seconds, 1 to 3600 (default 120)')
     parser.add_argument('cmd',nargs=argparse.REMAINDER)
     o=parser.parse_args()
     check(os.getuid()!=0 and os.geteuid()==os.getuid(),'run as ordinary user')
     for fd in (0,1,2):
         os.fstat(fd)
+    if o.seconds is None:
+        o.seconds = 120
     check(1<=o.seconds<=3600,'time must be 1..3600 seconds')
     if o.check:
-        check(not(o.cmd or o.gui or o.file or o.bundle or o.exec_file or o.network),'use --check alone')
+        check(not(o.cmd or o.gui or o.file or o.bundle is not None or o.exec_file or o.network),
+              'use --check alone')
         os.environ['SANDBOX_CANARY']='must not appear inside'
         return run(['/usr/bin/python3','-IS','-c',PROBE],[],o.seconds)
-    check(not o.network or len(o.network) == 1, 'specify --network only once')
-    network = o.network[0] if o.network else 'offline'
+    network = o.network or 'offline'
     if o.cmd[:1]==['--']:
         o.cmd.pop(0)
     if not o.cmd:
@@ -646,7 +666,7 @@ def main():
     if o.cmd[0]=='allow-network':
         # Compose outside-in. No privileged program is run by a sandboxed child.
         check(network == 'host', 'use sandbox --network host allow-network to request a grant')
-        check(not(o.gui or o.file or o.bundle or o.exec_file or o.seconds!=120),
+        check(not(o.gui or o.file or o.bundle is not None or o.exec_file or o.seconds!=120),
               'use allow-network OPTIONS -- sandbox --network host OPTIONS PROGRAM')
         path='/usr/local/bin/allow-network'
         os.execv(path,[path,'--boxed',*o.cmd[1:]])

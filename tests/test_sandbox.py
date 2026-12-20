@@ -1,4 +1,5 @@
 """Real unprivileged launches. Run on a Linux host with user namespaces."""
+import fcntl
 import os
 from pathlib import Path
 import platform
@@ -222,10 +223,21 @@ with socket.socket() as server:
 ''', str(host.getsockname()[1]))
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_conflicting_network_options_fail_before_launch(self):
-        self.assert_refused(b'specify --network only once',
-                            '--network', 'offline', '--network', 'host', 'true')
+    def test_conflicting_options_fail_before_launch(self):
+        for option, first, second in [('--network', 'offline', 'host'),
+                                      ('--seconds', '5', '120'),
+                                      ('--bundle', '/opt/a', '/opt/b')]:
+            with self.subTest(option=option):
+                self.assert_refused(f'specify {option} only once'.encode(),
+                                    option, first, option + '=' + second, '--file', 'missing', 'true')
+        self.assert_refused(b'time must be', '--seconds=0', 'true')
+        self.assert_refused(b'use --check alone', '--bundle=', '--check')
         self.assert_refused(b'use sandbox --network host', 'allow-network', '--preview')
+
+    def test_program_arguments_can_repeat_launcher_options(self):
+        result = launch('--seconds', '10', '--', 'echo', '--seconds', '1', '--seconds=2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b'--seconds 1 --seconds=2\n')
 
     def assert_filter_refused(self, gui, network):
         box = runpy.run_path(str(SANDBOX))
@@ -409,6 +421,16 @@ for fd in range(3, 256):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b'\x1b[2J\x00\xff')
 
+    def test_nonblocking_output_preserves_partial_writes(self):
+        def small_pipe():
+            fcntl.fcntl(1, fcntl.F_SETPIPE_SZ, 4096)
+            os.set_blocking(1, False)
+
+        result = launch('python3', '-IS', '-c', 'import os; os.write(1, bytes(range(251))*4096)',
+                        preexec_fn=small_pipe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, bytes(range(251))*4096)
+
     def test_terminal_output_escapes_control_sequences(self):
         master, slave = os.openpty()
         try:
@@ -431,16 +453,18 @@ for fd in range(3, 256):
         self.assertIn(b'output limit reached', result.stderr)
 
     def test_deadline_with_full_output_pipe_and_blocked_alarm(self):
-        def block_alarm():
+        def prepare_pipe():
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+            os.set_blocking(2, blocking)
 
         # Keep the pipe open but don't drain it, including the diagnostic.
         args = [SANDBOX, '--seconds', '1', 'python3', '-IS', '-c',
                 'import os; os.write(2, b"x" * (2**22))']
-        with subprocess.Popen(args, preexec_fn=block_alarm,
-                              stderr=subprocess.PIPE) as process:
-            try:
-                self.assertEqual(process.wait(timeout=5), 124)
-            finally:
-                if process.poll() is None:
-                    process.kill()
+        for blocking in (True, False):
+            with self.subTest(blocking=blocking), subprocess.Popen(
+                    args, preexec_fn=prepare_pipe, stderr=subprocess.PIPE) as process:
+                try:
+                    self.assertEqual(process.wait(timeout=5), 124)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
