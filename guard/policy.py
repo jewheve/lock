@@ -21,6 +21,9 @@ MAX = 256 * 1024
 ZERO = '0' * 64
 NFT = '/usr/sbin/nft'
 ENGINE = HERE / 'engine.nft'
+# Hook -> base policy. Only the fixed engine may define these chains.
+HOST_HOOKS = {'input': 'accept', 'output': 'drop'}
+HOST_CHAINS = {'guard_' + hook for hook in HOST_HOOKS}
 
 
 def pack(x):
@@ -181,11 +184,21 @@ def nft(args, data=None):
     return r.stdout
 
 
+def ipv6_drop(expr):
+    # nft may render NFPROTO_IPV6 by name or by number.
+    for family in ('ipv6', 10):
+        match = {'op': '==', 'left': {'meta': {'key': 'nfproto'}}, 'right': family}
+        if expr == [{'match': match}, {'drop': None}]:
+            return True
+    return False
+
+
 def normalize(doc, live=False, empty=False):
     """Reject out-of-scope objects and canonicalize static readback."""
     fields(doc, 'nftables')
     rows = []
     chains, hooks, sets = set(), set(), set()
+    pending = HOST_CHAINS.copy()
     for row in doc['nftables']:
         need(isinstance(row, dict) and len(row) == 1, 'bad nft object')
         kind, src = next(iter(row.items()))
@@ -209,12 +222,12 @@ def normalize(doc, live=False, empty=False):
                 chains.add(name)
                 if 'hook' in obj:
                     hook = obj['hook']
-                    need(hook in ('output', 'forward') and hook not in hooks and
-                         obj['type'] == 'filter', 'only output and optional forward filter hooks')
+                    need((hook in HOST_HOOKS or hook == 'forward') and hook not in hooks and
+                         obj['type'] == 'filter', 'unexpected or duplicate filter hook')
                     hooks.add(hook)
-                    if hook == 'output':
-                        need(name == 'guard_output' and obj['prio'] == 250 and obj['policy'] == 'drop',
-                             'guard output was changed')
+                    if hook in HOST_HOOKS:
+                        need(name == 'guard_' + hook and obj['prio'] == 250
+                             and obj['policy'] == HOST_HOOKS[hook], 'guard ' + hook + ' was changed')
                     else:
                         need(name == 'forward', 'name the owner forwarding chain forward')
                 else:
@@ -231,14 +244,18 @@ def normalize(doc, live=False, empty=False):
                     need(not set(obj.get('flags', [])) - {'constant', 'interval'},
                          'owner sets must be static')
             else:
-                need(obj['chain'] in ('outbound', 'forward', 'guard_output'), 'unrecognized chain')
-                if obj['chain'] != 'guard_output':
+                chain = obj['chain']
+                if chain in pending:
+                    need(ipv6_drop(obj['expr']), 'missing initial IPv6 drop in ' + chain)
+                    pending.remove(chain)
+                elif chain != 'guard_output':
+                    need(chain in ('outbound', 'forward'), 'unexpected rule in ' + chain)
                     rendered = pack(obj['expr'])
                     need(not any(t in rendered for t in (b'@tcp4', b'@udp4', b'"jump"', b'"goto"',
                              b'"vmap"', b'"mangle"', b'"queue"', b'"notrack"', b'"flow"')),
                          'unsupported control transfer or grant reference')
         rows.append({kind: obj})
-    need('outbound' in chains and 'output' in hooks and sets == {'tcp4', 'udp4'},
+    need('outbound' in chains and HOST_CHAINS <= chains and not pending and sets == {'tcp4', 'udp4'},
          'incomplete guard policy')
     # Preserve rule order within each chain, regardless of object dump ordering.
     def order(row):
@@ -257,7 +274,7 @@ def compile_native(source, parent_ns):
     original = parse(nft(['-j', '-n', '-s', 'list', 'ruleset']))['nftables']
     for row in original:
         if 'chain' in row:
-            need(row['chain']['name'] not in ('guard_output',) and
+            need(row['chain']['name'] not in HOST_CHAINS and
                  row['chain'].get('hook') in (None, 'forward'), 'reserved chain or forbidden hook')
         if 'set' in row:
             need(row['set']['name'] not in ('tcp4', 'udp4'), 'reserved grant set')

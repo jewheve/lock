@@ -47,7 +47,8 @@ HELP="""Run --preview first. The separate, machine-wide guard must be active.
   allow-network --sign ~/.ssh/approval  (on the trusted signer)
 -l adds one private IPv4. --only removes public Internet. --port limits that
 LAN address only. --protocol restricts the entire grant, including DNS.
-Default: TCP and UDP over IPv4, one uplink, static routing. No IPv6.
+Default: TCP and UDP over IPv4, one uplink, static routing. The active guard
+drops IPv6 in both directions, including loopback. Grants are IPv4-only.
 The command and its children share a time-limited grant.
 --reap cleans registered grants for departed groups after an interruption.
 CAUTION: --trial and --lock block SSH, DHCP, loopback, forwarding and services.

@@ -19,6 +19,13 @@ def launch(*args, **options):
 class SnapshotTests(unittest.TestCase):
     """Exercise input validation directly, before any Bubblewrap setup."""
 
+    def test_resolvers_keep_only_ipv4(self):
+        resolvers = runpy.run_path(str(SANDBOX))['resolvers']
+        self.assertEqual(resolvers(b'nameserver ::1\nnameserver ::ffff:192.0.2.1\n'), b'')
+        valid = b'nameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.3\n'
+        data = b'nameserver 2001:db8::1\nnameserver invalid\n' + valid + b'nameserver 192.0.2.4\n'
+        self.assertEqual(resolvers(data), valid)
+
     def test_snapshot_is_a_copy(self):
         snapshot = runpy.run_path(str(SANDBOX))['snapshot']
         with tempfile.TemporaryDirectory() as tmp:
@@ -54,6 +61,32 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b'OK subprocess', result.stdout)
         self.assertIn(b'OK CLI filter marker', result.stdout)
+        self.assertIn(b'OK deny AF_INET6', result.stdout)
+
+    def test_ipv4_only_in_app_and_child(self):
+        result = launch('python3', '-IS', '-c', '''
+import errno, os, socket
+def check():
+    for kind, proto in ((socket.SOCK_STREAM, socket.IPPROTO_TCP),
+                        (socket.SOCK_DGRAM, socket.IPPROTO_UDP)):
+        for protocol in (0, proto):
+            with socket.socket(socket.AF_INET, kind, protocol) as sock:
+                sock.bind(('127.0.0.1', 0))
+            try:
+                socket.socket(socket.AF_INET6, kind, protocol)
+            except OSError as exc:
+                if exc.errno != errno.EPERM:
+                    raise
+            else:
+                raise SystemExit('unexpected IPv6 socket')
+check()
+pid = os.fork()
+if not pid:
+    check()
+    os._exit(0)
+raise SystemExit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_wrong_mode_filter_stops_before_exec(self):
         box = runpy.run_path(str(SANDBOX))

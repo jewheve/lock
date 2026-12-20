@@ -11,10 +11,10 @@ The project and all its tools are designed for IPv4 only. The default policy den
 | Tool | Current enforcement |
 | --- | --- |
 | `allow-network` | The active legacy guard drops IPv6 input and output. Its exceptions match only IPv4. |
-| `lock-guard` | The [engine](guard/engine.nft) leaves input to the host firewall and accepts tracked replies for both address families. The [sample policy](guard/guard.nft) also permits IPv6 loopback. |
-| `sandbox` | Shares the host network and relies on host filtering for IPv6. |
+| `lock-guard` | The active [engine](guard/engine.nft) drops IPv6 first in both host hooks. Tracked replies, owner rules, loopback and grants cannot override these drops. |
+| `sandbox` | Both CLI and GUI deny creation of `AF_INET6` sockets before the program runs. Descendants inherit the filter. The generated resolver file contains only IPv4 servers. |
 
-With the standalone guard or sandbox, verify that the host firewall enforces the IPv6 policy in both directions.
+The standalone guard covers local input and output in its network namespace. The owner controls forwarded packets separately. The sandbox shares the host network. Its socket filter cannot revoke a socket passed by another process, for example through GUI IPC. Use an active guard for host-wide packet filtering.
 
 ## Responsibilities after the split
 
@@ -44,7 +44,7 @@ The [sandbox loopback policy](ARCHITECTURE.md#loopback-policy) is separate. A ho
 
 ### Host connections and replies
 
-For IPv4, the standalone guard will enforce the host defaults in `OUTPUT` and leave `INPUT` to the existing firewall. If that firewall admits an SSH connection to the host, the guard must allow tracked replies to the client. An SSH connection initiated by the host still follows the destination policy.
+For IPv4, the standalone guard enforces the host defaults in `OUTPUT` and leaves inbound decisions to the existing firewall. If that firewall admits an SSH connection to the host, the guard must allow tracked replies to the client. An SSH connection initiated by the host still follows the destination policy.
 
 Use [connection tracking direction](https://manpages.debian.org/trixie/nftables/nftables.8.en.html#CONNTRACK_EXPRESSIONS) to distinguish replies from host-initiated traffic. A blanket exception for established connections would let a host-initiated flow outlive its grant. Check the grant on every outgoing packet that depends on it.
 

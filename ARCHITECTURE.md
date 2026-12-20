@@ -30,7 +30,7 @@ Keep a private network namespace for each offline job. Let [Bubblewrap configure
 
 Keep the local Unix socket pairs needed for IPC. Prevent the job from inheriting or receiving open IP sockets, since a socket creation filter cannot revoke an existing descriptor. If the launcher cannot enforce the requested isolation, it must stop before starting the program.
 
-**Current behavior differs.** The legacy guard drops IP loopback traffic. The standalone guard’s sample policy allows both IPv4 and IPv6 loopback. The standalone sandbox shares the host network namespace and can reach local listeners when the host firewall permits it.
+**Current behavior differs.** The legacy guard drops IP loopback traffic. The standalone guard blocks IPv6 in both directions and its sample policy allows IPv4 loopback. The sandbox blocks IPv6 socket creation. It shares the host network namespace and can reach IPv4 listeners when the host firewall permits it.
 
 ## Sandbox threat model
 

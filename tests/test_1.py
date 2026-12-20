@@ -53,7 +53,7 @@ with open('/in/reply', 'rb', buffering=0) as reply:
 
 def deny_socket_filter():
     # Stack a single restriction on top of the normal CLI filter. The CLI
-    # already restricts socket() to IP and uses socketpair() for local IPC.
+    # already restricts socket() to IPv4 and uses socketpair() for local IPC.
     lib = ctypes.CDLL('libseccomp.so.2')
     lib.seccomp_init.restype = ctypes.c_void_p
     lib.seccomp_release.restype = None

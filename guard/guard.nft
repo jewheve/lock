@@ -1,5 +1,5 @@
 # Native owner policy for lock-guard. Use it with the bundled engine.nft.
-# No INPUT hook. No forwarding hook unless you explicitly provide one.
+# The engine blocks IPv6 on INPUT and OUTPUT. Only IPv4 reaches outbound.
 # Fall through to the time-limited grants and finally the engine's default drop.
 table inet lock_guard {
     chain outbound {
@@ -8,9 +8,6 @@ table inet lock_guard {
         # Optional examples. Replace the example ranges before enabling.
         # ip daddr 192.168.50.0/24 accept
         # ip daddr 192.168.50.20 tcp dport 631 accept
-
-        # IPv6 is unsupported. The loopback rule above matches both families.
-        # Verify that the host firewall blocks inbound and outbound IPv6.
     }
 
     # If you own a FORWARD policy, put the existing rules here as a native

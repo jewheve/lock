@@ -5,18 +5,18 @@ Experimental Linux tools for confining programs and controlling outbound connect
 **IPv4 only.** The lock project and its tools do not support IPv6. The project’s default policy denies both inbound and outbound IPv6 traffic, including loopback. Temporary grants apply only to IPv4.
 
 > [!IMPORTANT]
-> The current standalone guard and sandbox do not fully enforce this policy. Verify that the host firewall blocks IPv6 in both directions. See [IPv6 enforcement by tool](NETWORK-GUARD.md#ipv6-policy).
+> **Upgrading an installed guard?** The fixed engine has changed. [Sign and stage the next revision](guard/README.md#upgrading-the-fixed-engine) before rebooting. Existing installations keep their current live rules until activation.
 
 | Tool | Use it for | Network behavior |
 | --- | --- | --- |
-| [`sandbox`](#try-the-sandbox) | Limit access to files, processes and system calls for a program and its children. | Shares the host network, including permitted loopback services. |
-| [`lock-guard`](guard/README.md) | Stage a signed host policy and grant one job temporary access to an IPv4 address, port and protocol. | The supplied policy allows loopback and tracked inbound replies. It blocks other outbound connections by default. |
+| [`sandbox`](#try-the-sandbox) | Limit access to files, processes and system calls for a program and its children. | Denies IPv6 socket creation in CLI and GUI mode. IPv4 uses the host network. |
+| [`lock-guard`](guard/README.md) | Stage a signed host policy and grant one job temporary access to an IPv4 address, port and protocol. | Drops host IPv6 input and output before any exceptions. The supplied policy allows IPv4 loopback and tracked replies. |
 | [`allow-network`](#preview-a-network-grant-without-privileges) | Preview rules or try the original combined guard and grant client. | The active legacy guard blocks IP loopback, inbound SSH and forwarding. It trusts host administrators. |
 
 > [!WARNING]
 > Keep the two network labs separate. Use a disposable VM with console access and a tested snapshot for live changes. Follow the [standalone guard guide](guard/README.md) for `lock-guard` or the [legacy procedure](#network-lab-procedure) for `allow-network`.
 
-A grant leaves the program's file access unchanged. You can run `allow-network … sandbox …` in the legacy lab to combine restrictions. A program can send anything it can read to a permitted destination.
+See [IPv6 enforcement by tool](NETWORK-GUARD.md#ipv6-policy) for the scope of each control. A grant leaves the program's file access unchanged. You can run `allow-network … sandbox …` in the legacy lab to combine restrictions. A program can send anything it can read to a permitted destination.
 
 ## What the tests establish
 
@@ -119,7 +119,7 @@ Run the following checks as an ordinary user **before** activating a guard. The 
 make -C guard test
 ```
 
-For a machine without Bubblewrap or merged `/usr`, run the input checks with `/usr/bin/python3 -IBS -m unittest discover -s tests -p test_sandbox.py -k SnapshotTests -v`. These checks exercise file copying and input limits. Full sandbox verification still requires a supported Linux host.
+For a machine without Bubblewrap or merged `/usr`, run the input checks with `/usr/bin/python3 -IBS -m unittest discover -s tests -p test_sandbox.py -k SnapshotTests -v`. These checks exercise file copying, input limits and IPv4 resolver selection. Full sandbox verification still requires a supported Linux host.
 
 | Tests | What they exercise |
 | --- | --- |

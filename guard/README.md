@@ -10,10 +10,10 @@ The guard manages one nftables table, `inet lock_guard`, in the system network n
 
 | Scope | Behavior of the supplied policy |
 | --- | --- |
-| OUTPUT | Blocks new outbound Internet and LAN connections by default. Allows traffic on `lo`. |
-| INPUT | Adds no input chain. The host firewall decides whether to accept inbound SSH. OUTPUT permits tracked replies to established inbound connections. |
+| OUTPUT | Drops IPv6 first. IPv4 tracked replies and IPv4 loopback are allowed. Other outbound traffic needs an owner rule or a grant. |
+| INPUT | Drops IPv6. The host firewall still decides which IPv4 connections to accept, including SSH. |
 | FORWARD | The example has no forwarding chain. The owner decides which forwarding rules to put in the protected table. Job grants leave forwarding unchanged. |
-| IPv6 | Unsupported. The [project policy](../NETWORK-GUARD.md#ipv6-policy) denies inbound and outbound IPv6 by default. This build leaves input to the host firewall and still permits tracked IPv6 replies and loopback. Verify both directions at the host firewall. |
+| IPv6 | The [fixed engine](engine.nft) blocks host IPv6 in both directions, including `::1`, neighbor discovery and established replies. Both chains must start with the IPv6 drop during compilation and live verification. |
 | Temporary grants | One unprivileged account, one cgroup v2 job, one numeric IPv4 destination, one port and either TCP or UDP for 10 to 7,200 seconds. |
 | Virtual machines | A guard inside a guest covers only the guest's table. Owning a table on the host gives the guard no control over tables managed by libvirt or firewalld. |
 
@@ -75,7 +75,9 @@ sudo systemd-run --unit="$unit.service" --slice=system.slice --service-type=exec
   --wait --pipe --collect /usr/bin/python3 -IBS "$PWD/../tests/test_2.py" --traffic
 ```
 
-The peer checks actual TCP and UDP delivery. Replies to both new and existing inbound connections must pass. UDP must fail before a grant, after revocation and on the wrong port. Outbound TCP data must stop when the grant expires. Test real SSH, client approval and worker exit separately. Stop if any check fails.
+The lab requires working IPv6 in the test namespaces. It proves delivery on the link and `::1`, checks the legacy baseline, removes it and proves delivery again. It then verifies that the standalone guard denies inbound UDP, new outbound UDP, tracked UDP replies and loopback over IPv6 before, during and after an IPv4 grant. Static neighbor entries keep these checks independent of neighbor discovery.
+
+For IPv4, replies to both new and existing inbound TCP connections must pass. UDP must fail before a grant, after revocation and on the wrong port. Outbound TCP data must stop when the grant expires. Test real SSH, client approval and worker exit separately. Stop if any check fails.
 
 The [Test 2 workflow](../.github/workflows/guard-test-2.yml) also builds a disconnected Debian guest for the installed guard. It checks a signed job, concurrent denial, networkd dependencies and signed disablement over four boots. See [reproduction instructions](VALIDATION.md#reproduce-and-review). The worker permits up to 32 starts per 10 seconds to accommodate short jobs. Each job normally requests status, admission and release. A failed owner check refuses the request before dispatch.
 
@@ -126,9 +128,9 @@ ip daddr 192.168.50.20 tcp dport 631 accept
 ```
 
 - To allow an entire LAN, replace the printer rule with a rule such as `ip daddr 192.168.50.0/24 accept`. Substitute the actual network. To block loopback by default, remove the `lo` rule. To allow Internet destinations, write native rules and specify local and reserved address exceptions explicitly.
-- The engine accepts tracked replies before evaluating the owner's rules. A final verdict in `outbound` takes precedence over grants. A catch-all drop there also blocks grants. Let grant-eligible traffic reach the end of the chain. [engine.nft](engine.nft) supplies the default drop.
+- The engine drops IPv6 before accepting tracked IPv4 replies or evaluating the owner's rules. A final verdict in `outbound` takes precedence over grants. A catch-all drop there also blocks grants. Let grant-eligible traffic reach the end of the chain. [engine.nft](engine.nft) supplies the default drop.
 - To include forwarding, add a `filter` base chain named `forward` inside this table using your own policy. The [example](examples/forward.nft) is for a lab. The guard never migrates rules automatically. Forwarding in other tables remains outside its protection. If rules span several tables or share one with INPUT, review table ownership and test the complete path before claiming protection.
-- Use one ASCII file of at most 64 KiB without includes, global commands or escape characters. Omit extra tables, INPUT, other hooks, helper chains, maps and mutable sets. The engine reserves `tcp4`, `udp4` and `guard_output`. The guard also rejects certain jumps, packet modifications and delegation mechanisms. It accepts a limited subset of native nftables syntax. The owner remains responsible for rule semantics and priority.
+- Use one ASCII file of at most 64 KiB without includes, global commands or escape characters. Omit extra tables, INPUT, other hooks, helper chains, maps and mutable sets. The engine reserves `tcp4`, `udp4`, `guard_input` and `guard_output`. The guard also rejects certain jumps, packet modifications and delegation mechanisms. It accepts a limited subset of native nftables syntax. The owner remains responsible for rule semantics and priority.
 - Review the entire policy on the signing machine, including the engine. Never load either file directly into the host firewall with `nft`.
 
 On the owner's machine, enter the host ID recorded through the trusted channel and sign the first revision.
@@ -215,6 +217,8 @@ To disable the guard, use `--disable` in place of `--rules guard.nft` in the nex
 The socket offers no password-based unlock or general live rule editor. To restore older rules, sign their contents again at a higher revision. Changing a key's passphrase cannot revoke existing copies of that key. If the administration key is lost or needs replacement, regain control of the host, review the history and enroll again in a trusted offline environment.
 
 ### Upgrading the fixed engine
+
+The IPv6 input and output rules change the signed engine digest. Existing installations need a new signed revision. A previous package cannot activate this engine.
 
 Any change to `engine.nft`, including a comment, changes its digest. Plan the upgrade on a disconnected test VM with console access. Keep a backup of the old build, signed policy and revision record together.
 

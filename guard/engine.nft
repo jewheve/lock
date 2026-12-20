@@ -3,7 +3,12 @@
 add set inet lock_guard tcp4 { type cgroupsv2 . ipv4_addr . inet_service; flags timeout; size 256; }
 add set inet lock_guard udp4 { type cgroupsv2 . ipv4_addr . inet_service; flags timeout; size 256; }
 
+# Fixed host boundary. IPv4 input remains subject to the host firewall.
+# Drop IPv6 before conntrack replies, owner rules (including lo) and grants.
+add chain inet lock_guard guard_input { type filter hook input priority 250; policy accept; }
+add rule inet lock_guard guard_input meta nfproto ipv6 drop
 add chain inet lock_guard guard_output { type filter hook output priority 250; policy drop; }
+add rule inet lock_guard guard_output meta nfproto ipv6 drop
 add rule inet lock_guard guard_output ct direction reply ct state established accept
 add rule inet lock_guard guard_output jump outbound
 add rule inet lock_guard guard_output meta nfproto ipv4 meta l4proto tcp ct direction original ct state { new, established } fib daddr type unicast socket cgroupv2 level 2 . ip daddr . tcp dport @tcp4 accept

@@ -30,10 +30,16 @@ TAG = 'lg' + 'c' * 32
 def dump():
     def obj(kind, **fields):
         return {kind: dict(family='inet', table=nf.NAME, handle=7, **fields)}
+    def deny6(chain):
+        return obj('rule', chain=chain, expr=[
+            {'match': {'op': '==', 'left': {'meta': {'key': 'nfproto'}}, 'right': 'ipv6'}},
+            {'drop': None}])
     rows = [{'metainfo': {'json_schema_version': 1}},
             {'table': dict(family='inet', name=nf.NAME, handle=1)},
             obj('chain', name='guard_output', hook='output', type='filter', prio=250, policy='drop'),
             obj('chain', name='outbound'),
+            obj('chain', name='guard_input', hook='input', type='filter', prio=250, policy='accept'),
+            deny6('guard_input'), deny6('guard_output'),
             obj('rule', chain='guard_output', expr=[{'jump': {'target': 'outbound'}}])]
     for proto in ('tcp4', 'udp4'):
         rows.append(obj('set', name=proto, flags=['timeout'],
@@ -136,7 +142,11 @@ class Scope(unittest.TestCase):
             text = p.installation(path.read_text()).decode()
             self.assertIn('create table inet lock_guard {', text)
             self.assertEqual(text.count('flags owner,persist;'), 1)
-            self.assertNotIn('hook input', text)
+            self.assertIn('hook input priority 250; policy accept;', text)
+            for chain in ('guard_input', 'guard_output'):
+                prefix = 'add rule inet lock_guard ' + chain + ' '
+                first = next(line for line in text.splitlines() if line.startswith(prefix))
+                self.assertEqual(first, prefix + 'meta nfproto ipv6 drop')
             self.assertIn('hook output priority 250; policy drop;', text)
             self.assertIn('ct direction reply ct state established accept', text)
             self.assertEqual(text.count('socket cgroupv2 level 2'), 2)
@@ -171,10 +181,29 @@ class Scope(unittest.TestCase):
         doc['nftables'].append(fwd)
         self.assertIn(fwd, p.normalize(doc))
 
+    def test_ipv6_drop_is_mandatory_and_first(self):
+        for chain in ('guard_input', 'guard_output'):
+            for change in ('omit', 'accept first', 'wrong family', 'wrong verdict'):
+                doc = dump()
+                rows = doc['nftables']
+                idx = next(i for i, row in enumerate(rows) if row.get('rule', {}).get('chain') == chain)
+                expr = rows[idx]['rule']['expr']
+                if change == 'omit':
+                    del rows[idx]
+                elif change == 'accept first':
+                    rows.insert(idx, {'rule': dict(rows[idx]['rule'], expr=[{'accept': None}])})
+                elif change == 'wrong family':
+                    expr[0]['match']['right'] = 'ipv4'
+                else:
+                    expr[1] = {'accept': None}
+                with self.subTest(chain=chain, change=change), self.assertRaises(ValueError):
+                    p.normalize(doc)
+
     def test_bad_dump(self):
         for idx, changes in [(1, {'name':'other'}), (2, {'policy':'accept'}), (2, {'prio':1}),
                              (3, {'table':'other'}), (4, {'family':'ip'}),
-                             (5, {'flags':[]}), (6, {'elem':[3]}), (6, {'type':'inet_service'})]:
+                             (4, {'policy':'drop'}), (4, {'name':'custom_input'}),
+                             (8, {'flags':[]}), (9, {'elem':[3]}), (9, {'type':'inet_service'})]:
             doc = dump()
             next(iter(doc['nftables'][idx].values())).update(changes)
             with self.subTest(changes=changes), self.assertRaises(ValueError):
@@ -182,7 +211,7 @@ class Scope(unittest.TestCase):
 
     def test_no_grant_reference_in_forward(self):
         doc = dump()
-        doc['nftables'][4]['rule'].update(chain='forward', expr=[{'set':'@tcp4'}])
+        doc['nftables'][7]['rule'].update(chain='forward', expr=[{'set':'@tcp4'}])
         with self.assertRaises(ValueError):
             p.normalize(doc)
 
@@ -190,14 +219,14 @@ class Scope(unittest.TestCase):
         doc = dump()
         before = p.normalize(doc)
         doc['nftables'][1]['table'].update(flags=['owner', 'persist'], handle=33)
-        doc['nftables'][5]['set']['elem'] = ['dynamic']
+        doc['nftables'][8]['set']['elem'] = ['dynamic']
         self.assertEqual(before, p.normalize(doc, True))
-        doc['nftables'][4]['rule']['expr'] = [{'accept':None}]
+        doc['nftables'][7]['rule']['expr'] = [{'accept':None}]
         self.assertNotEqual(before, p.normalize(doc, True))
 
     def test_job_bounds(self):
         for field, value in [('uid', 0), ('gid', 0), ('seconds', True), ('seconds', 9), ('port', 0),
-                             ('seconds', 7201), ('ip','127.0.0.1'), ('ip','::1'), ('ip','224.0.0.1'),
+                             ('seconds', 7201), ('ip','127.0.0.1'), ('ip','::1'), ('ip','::ffff:192.0.2.1'), ('ip','224.0.0.1'),
                              ('port', 65536), ('proto','icmp'), ('argv', ['relative']), ('tag','../a'),
                              ('cgroup',0), ('issued',int(time.time())+90)]:
             with self.subTest(field=field), self.assertRaises(ValueError):

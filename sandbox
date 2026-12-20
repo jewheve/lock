@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -IS
 """sandbox v0.3 (lab). Generic shared-kernel process confinement.
-No IP firewall in this launcher. Use the independent host guard for egress.
+IPv4 sockets only. Use the independent host guard for packet filtering.
 Start as an ordinary trusted caller. Never setuid or delegate launch options.
 """
 import argparse
@@ -8,12 +8,14 @@ import codecs
 import ctypes as c
 import errno
 import fcntl
+import ipaddress
 import os
 import platform
 import re
 import resource
 import selectors
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -24,7 +26,7 @@ MB = 1024 * 1024
 ENV = dict(PATH='/usr/bin:/usr/sbin', LANG='C.UTF-8', HOME='/home/box',
            USER='box', LOGNAME='box', SHELL='/bin/sh', TERM='dumb',
            XDG_RUNTIME_DIR='/run/user', TMPDIR='/tmp')
-EXAMPLES = """No application profiles. Host network policy remains in effect.
+EXAMPLES = """IPv4 only. Host network policy remains in effect.
   sandbox --check
   sandbox --file ./notes.txt wc -l /in/notes.txt
   sandbox --exec-file ./my-tool --version
@@ -64,16 +66,18 @@ for name,minor in devices.items():
 require(not os.path.exists('/sys') and bool(gui)==os.path.exists('/proc'))
 require(all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (1,2)))
 require(os.fstat(0).st_rdev==os.stat('/dev/null').st_rdev and stat.S_ISCHR(os.fstat(0).st_mode))
-# Query the actual Unix socket policy in CLI mode, even on hosts where
-# another inherited seccomp filter already exists.
-if not gui:
-    import socket
+# Check both modes before exec. An unavailable protocol is not proof of filtering.
+import socket
+def denied(family, kind):
     try:
-        socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        with socket.socket(family, kind):
+            require(False)
     except OSError as exc:
-        require(exc.errno==errno.EPERM)
-    else:
-        require(False)
+        require(exc.errno == errno.EPERM)
+denied(socket.AF_INET6, socket.SOCK_STREAM)
+denied(socket.AF_INET6, socket.SOCK_DGRAM)
+if not gui:
+    denied(socket.AF_UNIX, socket.SOCK_STREAM)
 """
 # GUI boot guard. Run inside the completed mount/PID sandbox before the app.
 # Scope AF_UNIX abstract sockets and signals, including descendants.
@@ -164,10 +168,11 @@ def seccomp(gui):
             rule('socketpair', Compare(0,4,1,0))
         else:
             socket_rule('socketpair',1,1,0)
-        for family in (2,10):  # IPv4, IPv6. Network grants belong to nftables.
-            for kind,protocol in ((1,6),(2,17)):
-                socket_rule('socket',family,kind,0)
-                socket_rule('socket',family,kind,protocol)
+        # Both modes use the same IPv4-only allowlist. Never admit AF_INET6.
+        for kind, protocol in ((socket.SOCK_STREAM, socket.IPPROTO_TCP),
+                               (socket.SOCK_DGRAM, socket.IPPROTO_UDP)):
+            socket_rule('socket', socket.AF_INET, kind, 0)
+            socket_rule('socket', socket.AF_INET, kind, protocol)
         for call in ('bind','connect','listen','accept4','accept','sendmmsg','recvmmsg'):
             rule(call, required=call!='accept')
         if gui:
@@ -265,6 +270,22 @@ def build(command, files, gui=False, bundle=None, exec_file=False):
             os.close(fd)
         raise
 
+def resolvers(data):
+    # Filter before applying the three-server limit on dual-stack hosts.
+    addresses = []
+    for line in data.splitlines():
+        fields = line.split()
+        if len(fields) < 2 or fields[0] != b'nameserver':
+            continue
+        try:
+            ipaddress.IPv4Address(fields[1].decode('ascii'))
+        except ValueError:
+            continue
+        addresses.append(b'nameserver ' + fields[1] + b'\n')
+        if len(addresses) == 3:
+            break
+    return b''.join(addresses)
+
 def construct(command, files, gui, bundle, exec_file, fds):
     uid, gid = os.getuid(), os.getgid()
     check(uid != 0 and gid != 0 and os.geteuid()==uid and os.getegid()==gid,
@@ -353,12 +374,10 @@ def construct(command, files, gui, bundle, exec_file, fds):
     # Provide numeric resolvers and public CA material, never the /etc tree.
     try:
         with open('/etc/resolv.conf','rb') as cfg:
-            addresses = [v.split()[1] for v in cfg.read(32768).splitlines()
-                         if v.split()[:1]==[b'nameserver'] and len(v.split())>=2
-                         and re.fullmatch(rb'[0-9A-Fa-f:.]+',v.split()[1])]
+            dns = resolvers(cfg.read(32768))
     except FileNotFoundError:
-        addresses=[]
-    blob('/etc/resolv.conf',b''.join(b'nameserver '+ip+b'\n' for ip in addresses[:3]))
+        dns = b''
+    blob('/etc/resolv.conf',dns)
     if gui:
         wd = os.environ.get('WAYLAND_DISPLAY','wayland-0')
         check(re.fullmatch(r'wayland-[0-9]+',wd),'expected wayland-N')
@@ -505,7 +524,7 @@ buf = (ctypes.c_uint32*2)(0x20080522,0)
 caps = (ctypes.c_uint32*6)()
 test(lib.capget(buf,caps)==0 and not any(caps),'empty effective, permitted and inherited capabilities')
 test(resource.getrlimit(resource.RLIMIT_CORE)==(0,0),'core dump limit')
-for family in (socket.AF_UNIX, socket.AF_NETLINK):
+for family in (socket.AF_UNIX, socket.AF_NETLINK, socket.AF_INET6):
     try: x=socket.socket(family,socket.SOCK_STREAM)
     except OSError as e: test(e.errno==errno.EPERM,'deny '+family.name)
     else: raise SystemExit('FAILED: sockets available')

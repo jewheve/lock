@@ -136,6 +136,16 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, net['baseline'](CONFIG))
 
+    def test_only_ipv4_can_reach_grants_or_replies(self):
+        result = self.preview('-l', '10.0.0.20', '--port', '443')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for chain, hook in (('incoming', 'input'), ('outgoing', 'output')):
+            self.assertIn(f'hook {hook} priority 250; policy drop;', result.stdout)
+            prefix = f"add rule inet {net['TABLE']} {chain} "
+            rules = [line for line in result.stdout.splitlines() if line.startswith(prefix)]
+            self.assertEqual(len(rules), 1)
+            self.assertTrue(rules[0].startswith(prefix + 'meta nfproto ipv4 '))
+
     def test_duplicate_policy_fields_are_rejected(self):
         self.config.write_bytes(b'{"interface":"eth1",' + net['pack'](CONFIG)[1:])
         result = self.preview()
@@ -156,6 +166,7 @@ class PreviewTests(unittest.TestCase):
 
     def test_preview_rejects_ambiguous_requests_before_output(self):
         for args in [('--only',), ('--port', '22'), ('--ttl', '9'), ('--root',),
+                     ('-l', '::1'), ('-l', '::ffff:10.0.0.20'), ('-l', '2001:db8::1'),
                      ('-l', '10.0.0.255'), ('-l', '10.1.0.20'), ('--display', 'wayland-0'),
                      ('--protocol', 'udp', '--protocol', 'tcp'), ('echo', 'hello')]:
             with self.subTest(args):
