@@ -5,6 +5,10 @@ Requires=lock-guard.socket
 After=local-fs.target lock-guard.socket
 Before=shutdown.target
 Conflicts=shutdown.target
+# Each short job starts this oneshot for status, admission and release.
+# Allow a burst of concurrent clients while keeping a finite start limit.
+StartLimitIntervalSec=10s
+StartLimitBurst=32
 
 [Service]
 Type=oneshot

@@ -99,6 +99,8 @@ class Scope(unittest.TestCase):
         self.assertEqual(sock['Socket']['FileDescriptorName'], 'lock-owner')
         self.assertEqual(sock['Socket']['Service'], 'lock-guard.service')
         self.assertEqual(writer['Service']['Type'], 'oneshot')
+        # Two quick admissions and releases plus a status probe must fit.
+        self.assertGreaterEqual(writer['Unit'].getint('StartLimitBurst'), 7)
         self.assertEqual(writer['Service']['RemainAfterExit'], 'no')
         self.assertEqual(writer['Service']['ExecStart'], '/usr/local/sbin/lock-guard _worker')
         self.assertEqual(boot['Service']['ExecStart'], '/usr/local/sbin/lock-guard _start')
