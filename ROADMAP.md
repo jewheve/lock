@@ -37,7 +37,7 @@ Keep [network mode](ARCHITECTURE.md#loopback-policy), GUI access, file selection
 
 Let users write and reuse a JSON file for a common launch. A launch profile can select an isolation level and request individual options. Keep the command line usable on its own. Load a file only when the caller explicitly selects it.
 
-This illustrative profile requests a window for an offline document viewer without requesting a GPU. The launcher does not accept JSON profiles today.
+This example requests GUI access with networking disabled and no hardware devices selected. The launcher does not accept JSON profiles today.
 
 ```json
 {
@@ -55,13 +55,15 @@ Treat the file as data. Reject unknown versions, unknown fields, duplicate keys,
 
 ## Hardware acceleration
 
-Keep hardware devices outside the sandbox by default, including in GUI mode. Require the caller to explicitly select each device for the job. A video editor may need GPU rendering or hardware video encoding and decoding. Running a large language model (LLM) locally may require GPU compute without a window or network access.
+Support GPU rendering and compute, along with hardware-accelerated video encoding and decoding. **Game support is outside the scope of `lock`.**
+
+Keep hardware devices outside the sandbox by default, including in GUI mode. Require the caller to explicitly select each device for the job.
 
 Show which device nodes, driver interfaces and supporting files the job would gain. Prefer a [render node](https://docs.kernel.org/gpu/drm-uapi.html#render-nodes) for the selected GPU where supported. Some [compute runtimes](https://rocm.docs.amd.com/en/latest/install/docker-containers.html) also require a shared device node. Never expose all of `/dev` or `/dev/dri` to satisfy one request.
 
 Rendering, video and compute can share a driver interface. Describe the operations the driver actually permits. If the requested boundary cannot be enforced, refuse the request and explain the limitation.
 
-**Acceptance tests** should verify default denial, explicit access to one selected GPU, denial for unrelated devices and a clean return to the default on the next launch. Cover headless inference, video encoding, a missing device and a driver that cannot enforce the requested scope. Include descriptors passed by the Wayland peer in the GUI review.
+**Acceptance tests** should verify default denial, explicit access to one selected GPU, denial for unrelated devices and a clean return to the default on the next launch. Cover GPU access without a GUI, hardware video encoding and decoding, a missing device and a driver that cannot enforce the requested scope. Include descriptors passed by the Wayland peer in the GUI review.
 
 ## Guard installation and diagnostics
 
