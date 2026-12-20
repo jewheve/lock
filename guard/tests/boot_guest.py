@@ -206,8 +206,8 @@ def approve(fd, msg):
     os.write(fd, (signature + '\n').encode())
 
 
-def check_cancelled(status, msg, code, output):
-    need(code == 130 and b'cancelled' in output, 'interrupted request did not cancel')
+def check_cancelled(status, msg, sig, code, output):
+    need(code == 128 + sig and b'cancelled' in output, f'{sig.name} did not cancel the request')
     need(b'unconfirmed' not in output, 'job cleanup unconfirmed')
     unit = msg['tag'] + '.service'
     need(not active(unit), 'job still active')
@@ -220,11 +220,11 @@ def check_cancelled(status, msg, code, output):
     need(guard('status') == status, 'owner changed on interruption')
 
 
-def interrupted_job(status):
+def interrupted_job(status, sig):
     with challenge(status, 8080, ['/usr/bin/true']) as (pid, fd, msg):
-        os.kill(pid, signal.SIGINT)
-        check_cancelled(status, msg, *finish(pid, fd))
-    print('PASS interrupted approval stopped waiting job and preserved owner')
+        os.kill(pid, sig)
+        check_cancelled(status, msg, sig, *finish(pid, fd))
+    print('PASS', sig.name, 'stopped waiting job and preserved owner')
 
 
 def tcp_grants():
@@ -233,7 +233,7 @@ def tcp_grants():
     return len(grants.get('elem', []))
 
 
-def interrupted_sandbox(status):
+def interrupted_sandbox(status, sig):
     # Exercise the installed client, the signed launcher and a real sandbox child.
     workload = CHILD_PROBE + """
 import os, time
@@ -249,14 +249,14 @@ time.sleep(60)
     with challenge(status, 8080, argv) as (pid, fd, msg):
         def cancel():
             need(tcp_grants() == 1, 'missing active sandbox grant')
-            os.kill(pid, signal.SIGINT)
+            os.kill(pid, sig)
 
         start = time.monotonic()
         approve(fd, msg)
-        check_cancelled(status, msg, *finish(pid, fd, cancel))
+        check_cancelled(status, msg, sig, *finish(pid, fd, cancel))
         need(tcp_grants() == 0 and time.monotonic() - start < msg['seconds'],
              'early TCP release not confirmed')
-    print('PASS signed sandbox child reached only 8080, cancellation removed the grant before expiry')
+    print('PASS', sig.name, 'stopped signed sandbox and removed TCP grant before expiry')
 
 
 def overlapping_job(status, first):
@@ -373,9 +373,12 @@ def exercise():
              or b'Permission denied' in attempt.stderr), 'unconfirmed administrative denial')
         need(guard('status') == status, 'changed after admin check')
         print('PASS installed guard denied direct root edit after re-exec')
-        interrupted_job(status)
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        for sig in signals:
+            interrupted_job(status, sig)
         approved_job(status)
-        interrupted_sandbox(status)
+        for sig in signals:
+            interrupted_sandbox(status, sig)
         signed_udp(status)
         check_paths()
         need(server.poll() is None and guard('status') == status, 'lost peer or owner')

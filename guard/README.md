@@ -27,7 +27,7 @@ An administrator who can replace the verifier or trusted keys, control PID 1, pa
 
 - Use a 64-bit Linux test system whose architecture matches the UAPI constants in the [compatibility check](tests/check_uapi.c). Test Linux 6.9 or later with `owner`, `persist`, `nf_tables`, `inet`, connection tracking, `nft_socket`, FIB and cgroup v2 support. Check the actual features even on newer kernels.
 - Run systemd as PID 1. The target is systemd 257 with Netfilter Netlink socket support and a `systemd-run` that accepts `--expand-environment=no`. Avoid containers that share the host network namespace.
-- Install Python 3.12 or later at `/usr/bin/python3` with `os.unshare` and glibc. There are no pip dependencies. The guard expects `/usr/sbin/nft` with JSON, both table flags and concatenated key types, and `/usr/bin/ssh-keygen` with SSHSIG support. Tests also require make, a C compiler and recent Linux headers.
+- Install Python 3.12 or later at `/usr/bin/python3` with `os.unshare`, `os.pidfd_open` and glibc. There are no pip dependencies. The guard expects `/usr/sbin/nft` with JSON, both table flags and concatenated key types, and `/usr/bin/ssh-keygen` with SSHSIG support. Tests also require make, a C compiler and recent Linux headers.
 - Keep the signer's clock close to the host clock. Use a static IPv4 address for the first trial. Have a way to transfer files and signatures while disconnected.
 - Use `allow-network` for temporary requests. Only `lock-guard` can authorize and apply a grant. The `sandbox` tool remains independent. A network grant provides no file isolation.
 
@@ -79,7 +79,7 @@ The lab requires working IPv6 in the test namespaces. It proves delivery on the 
 
 For IPv4, replies to both new and existing inbound TCP connections must pass. UDP must fail before a grant, after revocation and on the wrong port. Outbound TCP data must stop when the grant expires. Test real SSH, client approval and worker exit separately. Stop if any check fails.
 
-The [Test 2 workflow](../.github/workflows/guard-test-2.yml) also builds a disconnected Debian guest for the installed guard. It checks cancellation while waiting for approval, overlapping signed jobs for one user on separate ports, concurrent denial, networkd dependencies, owner loss and signed disablement over four boots. It installs Bubblewrap and `sandbox` inside the guest to test cancellation after approval. A sandboxed child must reach the approved TCP port, fail on a second port and reach the first again. After cancellation the grant must disappear before expiry. See [reproduction instructions](VALIDATION.md#reproduce-and-review).
+The [Test 2 workflow](../.github/workflows/guard-test-2.yml) also builds a disconnected Debian guest for the installed guard. It checks cancellation while waiting for approval, overlapping signed jobs for one user on separate ports, concurrent denial, networkd dependencies, owner loss and signed disablement over four boots. It installs Bubblewrap and `sandbox` inside the guest to test cancellation after approval. A sandboxed child must reach the approved TCP port, fail on a second port and reach the first again. The guest tests `SIGINT`, `SIGTERM` and `SIGHUP` both before approval and during an active grant. Each cancellation must leave the unit stopped, the launch gate removed and the owner unchanged. The active grant must disappear before expiry. See [reproduction instructions](VALIDATION.md#reproduce-and-review).
 
 The worker permits up to 32 starts per 10 seconds to accommodate short jobs. Each job normally requests status, admission and release. A failed owner check refuses the request before dispatch.
 
@@ -208,6 +208,8 @@ Review the fields and return only the signature within 150 seconds. Both `sign` 
 The worker inserts the cgroup ID, destination address and port into a timed kernel set for TCP or UDP. It computes a conservative launch deadline using the boot clock sampled before insertion and the smaller of the requested duration and the kernel readback. The worker, client and waiting process check this deadline. A scheduling delay between the final check and exec is still possible. The kernel enforces the actual packet deadline. Packets that rely on a grant need a matching set element even on an established connection. The owner's general allow rules continue to apply after a grant expires.
 
 The guard attempts early removal on job exit and may stop a job that runs past the deadline. Expiry follows the kernel clock. Restoring a VM snapshot can affect that clock and the grant state. This client accepts no DNS names, wildcard grants or root jobs.
+
+To cancel a job, press Ctrl+C. The launcher also handles `SIGTERM` and `SIGHUP`. It lets any pending worker operation finish, closes the launch gate, requests a stop for the job and attempts early release. Cancellation returns 130 for `SIGINT`, 143 for `SIGTERM` or 129 for `SIGHUP`. These codes report interruption. Check the unit and grant if cleanup is unconfirmed. A crash or `SIGKILL` can prevent cleanup, so the kernel timeout remains necessary.
 
 ## 7. Change the policy or disable the guard
 

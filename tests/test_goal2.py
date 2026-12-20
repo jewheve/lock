@@ -6,6 +6,7 @@ See tests/GOAL2.md for the separate packet and ownership experiments.
 import fcntl
 import os
 from pathlib import Path
+import signal
 import subprocess as sp
 import sys
 import tempfile
@@ -88,12 +89,14 @@ class Goal2(unittest.TestCase):
         self.net.adopt.assert_not_called()
         self.assertEqual(list(r.RUN.glob('spent-*')), [])
 
-    def signer(self, args, answers):
+    def signer(self, args, answers, *, ignore_sigchld=False):
         # The real CLI reads /dev/tty. Keep the scripted terminal private and
         # keep the operator's review separate from redirected command output.
         def attach_terminal():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            if ignore_sigchld:
+                signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 
         master, slave = os.openpty()
         try:
@@ -135,6 +138,16 @@ class Goal2(unittest.TestCase):
         approval = dict(message=job, signature=result.stdout.strip().decode('ascii'))
         self.assertEqual(self.request(approval)['status'], 'granted')
         self.net.grant.assert_called_once_with('udp', nf.lease_key(5001, '192.0.2.2', 18081), 20000)
+
+    @unittest.skipIf(os.geteuid() == 0, 'the signer requires an ordinary account')
+    def test_cli_preserves_signer_failure_with_inherited_sigchld_ignore(self):
+        job = self.challenge()
+        result = self.signer(['approve', '--host', job['host'], '--policy', self.digest,
+                              '--key', r.RUN/'missing-key'], [p.b64(p.pack(job)), 'GRANT'],
+                             ignore_sigchld=True)
+        self.assertIn(b'Type GRANT', self.review)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b'')
 
     @unittest.skipIf(os.geteuid() == 0, 'the signer requires an ordinary account')
     def test_cli_signer_refuses_root_stale_or_unrelated_request(self):

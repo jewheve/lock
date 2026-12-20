@@ -50,8 +50,9 @@ The [offline tests](test_goal2.py) use disposable Ed25519 keys, real SSHSIG
 signing and verification, the worker's `dispatch` path and actual replay
 markers in a temporary directory. They substitute file ownership checks,
 boot identity, cgroup observations, Netfilter and rule readback. They never
-start a service, change credentials or edit a firewall. Two tests run the
-actual signer executable on a private pseudo-terminal. They are skipped
+start a service, change credentials or edit a firewall. The CLI tests run the
+actual signer executable on a private pseudo-terminal and check that an
+inherited ignored `SIGCHLD` cannot hide a signing error. They are skipped
 when run as root because the signer requires an ordinary account.
 
 | Question | Required observation |

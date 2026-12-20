@@ -9,7 +9,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SANDBOX = Path(__file__).resolve().parents[1] / 'sandbox'
@@ -21,6 +21,24 @@ def launch(*args, **options):
 
 class SnapshotTests(unittest.TestCase):
     """Exercise input validation directly, before any Bubblewrap setup."""
+
+    def test_usr_alias_requires_matching_directory_and_mount_flags(self):
+        check_alias = runpy.run_path(str(SANDBOX))['check_usr_alias']
+        with tempfile.TemporaryDirectory() as tmp:
+            source, alias = Path(tmp) / 'bin', Path(tmp) / 'alias'
+            source.mkdir()
+            alias.symlink_to(source)
+            check_alias(alias, source)
+            with self.assertRaisesRegex(ValueError, 'merged /usr'):
+                check_alias(alias, tmp)
+        # Bind mounts can have different paths and flags for the same inode.
+        with patch('os.path.samefile', return_value=True), patch('os.statvfs') as statfs:
+            normal = Mock(f_flag=0)
+            noexec = Mock(f_flag=os.ST_NOEXEC)
+            statfs.side_effect = [normal, normal, noexec, normal]
+            check_alias('/bin', '/usr/bin')
+            with self.assertRaisesRegex(ValueError, 'mount flags'):
+                check_alias('/bin', '/usr/bin')
 
     def test_resolvers_keep_only_ipv4(self):
         resolvers = runpy.run_path(str(SANDBOX))['resolvers']

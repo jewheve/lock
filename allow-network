@@ -73,13 +73,18 @@ def request(argv):
     cwd = a.cwd if hasattr(a, 'cwd') else os.getcwd()
     if not os.path.isabs(cwd) or '..' in cwd.split('/'):
         parser.error('use an absolute job directory without ..')
-    # The final signed frame includes host and cgroup data known only to the guard.
     if len(command) > 128:
         parser.error('at most 128 arguments including the executable')
-    if len(json.dumps([cwd, command], separators=(',', ':'))) >= 3000:
-        parser.error('arguments exceed terminal frame')
-    return a.preview, dict(user=user, ip=str(ip), port=a.port, proto=getattr(a, 'proto', 'tcp'),
-                           seconds=seconds, cwd=cwd, argv=command)
+    fields = dict(ip=str(ip), port=a.port, proto=getattr(a, 'proto', 'tcp'),
+                  seconds=seconds, cwd=cwd, argv=command)
+    # Count the smallest possible v2 frame without consulting the host or guard.
+    # The real IDs, timestamp and resolved path can only increase its size.
+    minimal = dict(fields, domain='lock-job-v2', host='0'*32, boot='0'*32, policy='0'*64,
+                   tag='lg'+'0'*32, cgroup=1, uid=1, gid=1, path='/', executable='0'*64, issued=1)
+    size = len(json.dumps(minimal, ensure_ascii=True, separators=(',', ':')))
+    if size > 3000:
+        parser.error(f'arguments exceed terminal frame (at least {size} bytes, limit 3000)')
+    return a.preview, dict(user=user, **fields)
 
 
 def main(argv):

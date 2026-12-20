@@ -7,13 +7,14 @@ from pathlib import Path
 import pwd
 import secrets
 import select
+import signal
 import socket
 import stat
 import subprocess as sp
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 import nf
 import policy as p
@@ -443,27 +444,86 @@ def execute(fd, argv, env, deadline):
     os.execve(fd, argv, env)
 
 
+class JobCancelled(Exception):
+    """Cancellation observed at a safe point in the launcher."""
+
+
+@contextmanager
+def job_signals():
+    # Only interrupt waits. Let in-flight worker transactions and cleanup finish
+    # even if the terminal hangs up or a second signal arrives.
+    pending = None
+
+    def record(signum, frame):
+        nonlocal pending
+        if pending is None:
+            pending = signum
+
+    def check():
+        if pending is not None:
+            raise JobCancelled(pending)
+
+    def wait(fd, timeout):
+        check()
+        ready = select.select([wake, fd], [], [], timeout)[0]
+        check()
+        return fd in ready
+
+    with ExitStack() as stack:
+        wake, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        stack.callback(os.close, wake)
+        stack.callback(os.close, writer)
+        previous = signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+        stack.callback(signal.set_wakeup_fd, previous)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            prior = signal.signal(sig, record)
+            stack.callback(signal.signal, sig, prior)
+        yield check, wait
+
+
+def job_warning(*details):
+    # A disconnected terminal must not interrupt the remaining cleanup steps.
+    try:
+        print(*details, file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
 def finish_job(proc, gate, envelope):
     # A failed stop does not establish whether the unit is still running.
     # Leave that decision to the worker's populated-cgroup check.
     try:
         gate.unlink(missing_ok=True)
     except OSError as err:
-        print('Cannot remove launch gate.', repr(err), file=sys.stderr)
+        job_warning('Cannot remove launch gate.', repr(err))
     try:
-        if proc.poll() is None:
+        # systemd-run can exit while the transient unit still has children.
+        running = proc.poll() is None
+        if not running:
+            try:
+                running = group(gate.name)[1]
+            except FileNotFoundError:
+                pass  # systemd already collected this unit
+        if running:
             sp.run([CTL, 'stop', gate.name + '.service'], env=p.ENV, timeout=10, check=True)
-    except (OSError, sp.SubprocessError) as err:
-        print('Job stop unconfirmed.', repr(err), file=sys.stderr)
+            proc.wait(timeout=5)
+    except (OSError, ValueError, sp.SubprocessError) as err:
+        job_warning('Job stop unconfirmed.', repr(err))
     if envelope is not None:
         try:
             submit('release', envelope)
         except Exception as err:
-            print('Early cleanup unconfirmed. Kernel timeout still required.', repr(err), file=sys.stderr)
+            job_warning('Early cleanup unconfirmed. Kernel timeout still required.', repr(err))
 
 
 def run_job(args):
+    with job_signals() as (check, wait):
+        return _run_job(args, check, wait)
+
+
+def _run_job(args, check, wait):
     status = submit('status')
+    check()
     need(status['status'] == 'owned', 'guard unavailable')
     user = pwd.getpwnam(args.user)
     need(user.pw_uid and user.pw_gid, 'use a non-root job account')
@@ -495,10 +555,12 @@ def run_job(args):
               '-p', 'KillMode=control-group', '-p', 'Delegate=no', '-p', 'NoNewPrivileges=yes',
               '-p', 'CapabilityBoundingSet=', '-p', 'TimeoutStopSec=3s',
               '-p', 'RuntimeMaxSec=' + str(230 + args.seconds), '--', str(BIN), '_wait', payload]
+    check()
     proc = sp.Popen(runner, cwd='/', env=p.ENV)
     envelope = None
     try:
         for _ in range(160):
+            check()
             need(proc.poll() is None, 'job stopped during startup')
             try:
                 ident, populated = group(tag)
@@ -509,6 +571,7 @@ def run_job(args):
             time.sleep(0.05)
         else:
             raise ValueError('cgroup did not start')
+        check()
         job.update(cgroup=ident, issued=int(time.time()))
         p.check_job(job)
         start_time = time.monotonic()
@@ -517,20 +580,28 @@ def run_job(args):
                       + p.b64(p.pack(job)) + '\nPaste signature only > ')
             tty.flush()
         with open('/dev/tty', encoding='ascii') as tty:
-            need(select.select([tty], [], [], 150)[0], 'approval timeout')
+            need(wait(tty, 150), 'approval timeout')
             signature = tty.readline(4096).strip()
         p.decode(signature, 4096)
         p.check_job(job)
         need(time.monotonic() - start_time < 150 and proc.poll() is None, 'stale approval')
+        check()
         envelope = {'message': job, 'signature': signature}
         received = submit('grant', envelope)
+        check()
         need(received.get('status') == 'granted' and received['tag'] == tag and
              group(tag) == (ident, True) and proc.poll() is None, 'launch gate refused')
         deadline = received['deadline_ns']
-        launch_budget(deadline)
-        # Publish only the numeric deadline, atomically, to the waiting user.
-        write(gate, p.pack(deadline), mode=0o644)
-        return proc.wait(timeout=launch_budget(deadline) + 10)
+        # Watch the helper and cancellation together, without polling the job.
+        pidfd = os.pidfd_open(proc.pid)
+        try:
+            launch_budget(deadline)
+            check()
+            write(gate, p.pack(deadline), mode=0o644)
+            need(wait(pidfd, launch_budget(deadline) + 10), 'job did not stop after expiry')
+            return proc.wait(timeout=5)
+        finally:
+            os.close(pidfd)
     finally:
         finish_job(proc, gate, envelope)
 

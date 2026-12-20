@@ -39,7 +39,7 @@ Use `sandbox` when a program needs less access than your account has. For exampl
 > [!WARNING]
 > Run a program as root only if the task requires it and you fully trust the program and everything it runs. In that case, you won't need `sandbox` in the first place. The launcher refuses to run as root.
 
-The scripts use `/usr/bin/python3 -IS` and the standard library. The sandbox needs 64-bit x86-64 or AArch64 Linux, merged `/usr`, user namespaces, `openat2`, a non-setuid `/usr/bin/bwrap` with the options used here, and `libseccomp.so.2`.
+The scripts use `/usr/bin/python3 -IS` and the standard library. The sandbox needs 64-bit x86-64 or AArch64 Linux, merged `/usr`, user namespaces, `openat2`, a non-setuid `/usr/bin/bwrap` with the options used here, and `libseccomp.so.2`. On systems with a merged `/usr`, paths such as `/bin` and `/usr/bin` must refer to the same directory with matching mount flags. The launcher imports only the `/usr` side of each pair.
 
 ```sh
 ./sandbox --check
@@ -79,7 +79,9 @@ The launcher stops if namespace setup fails. GUI applications can still exchange
 
 ## Preview a network grant without privileges
 
-Preview one job as an ordinary user. The client prints the intended request locally. The guard performs final validation of the executable, account and 3,000-byte signed challenge. It needs no running guard, signer or administrative privileges for a preview.
+Preview one job as an ordinary user. The client prints the intended request locally without contacting the guard or signer. No administrative privileges are needed.
+
+Both preview and submission reject a request if even the smallest possible signed challenge exceeds 3,000 bytes. Unicode names can take more space when escaped in JSON. Shorten long paths or arguments if needed. The guard checks the final size once it knows the resolved executable path, IDs and timestamp.
 
 ```sh
 ./allow-network --preview --ip 10.0.0.20 --port 8080 --proto tcp --seconds 20 -- /usr/bin/curl http://10.0.0.20:8080/

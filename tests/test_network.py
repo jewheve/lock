@@ -84,6 +84,31 @@ class Requests(unittest.TestCase):
         self.exec.assert_not_called()
         self.access.assert_not_called()
 
+    def test_oversized_unicode_request_stops_before_authentication(self):
+        command = ['sandbox', '--network', 'host']
+        for i in range(6):
+            command.extend(['--file', 'تقرير' * 15 + str(i) + '.pdf'])
+        command.append('true')
+        args = ['--cwd', '/home/alice', *ENDPOINT, '--', *command]
+        for options in (['--preview'], []):
+            with self.subTest(options=options):
+                self.refuse([*options, *args], 'arguments exceed terminal frame')
+        self.access.assert_not_called()
+
+    def test_frame_lower_bound_matches_guard_at_limit(self):
+        self.enterContext(patch.object(sys, 'path', sys.path.copy()))
+        policy = runpy.run_path(str(ROOT/'guard/lock-guard'))['p']
+        fields = dict(ip='192.0.2.20', port=8080, proto='tcp', seconds=600,
+                      cwd='/tmp', argv=['/usr/bin/true', ''])
+        minimal = dict(fields, domain=policy.JOB, host='a'*32, boot='b'*32, policy='c'*64,
+                       tag='lg'+'d'*32, cgroup=1, uid=1, gid=1, path='/', executable='e'*64, issued=1)
+        fields['argv'][1] = 'x' * (3000 - len(policy.pack(minimal)))
+        policy.check_job(minimal, now=1)
+        args = ['--preview', '--cwd', fields['cwd'], *ENDPOINT, '--', *fields['argv']]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(self.main(args), 0)
+        self.refuse([*args[:-1], args[-1] + 'x'], 'arguments exceed terminal frame')
+
     def test_missing_guard_or_local_authorization_stops(self):
         self.access.return_value = False
         self.refuse(LIVE, 'lock-guard unavailable', usage=False)

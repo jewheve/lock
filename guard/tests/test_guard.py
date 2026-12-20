@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import runpy
+import signal
 import socket
 import struct
 import subprocess as sp
@@ -111,6 +112,63 @@ class LaunchGate(unittest.TestCase):
 
 
 class JobCleanup(unittest.TestCase):
+    def test_cancellation_keeps_first_signal_and_restores_handlers(self):
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        original = {sig: signal.getsignal(sig) for sig in signals}
+        for sig in signals:
+            with self.subTest(sig=sig), r.job_signals() as (check, wait):
+                check()
+                signal.raise_signal(sig)
+                with self.assertRaises(r.JobCancelled) as caught:
+                    check()
+                # Another signal during cleanup must not raise asynchronously.
+                signal.raise_signal(signal.SIGINT)
+                self.assertEqual(caught.exception.args, (sig,))
+                with self.assertRaises(r.JobCancelled) as repeated:
+                    check()
+                self.assertEqual(repeated.exception.args, (sig,))
+            self.assertEqual({s: signal.getsignal(s) for s in signals}, original)
+
+    def test_wait_wakes_on_termination(self):
+        # Exercise a blocking wait in a separate interpreter.
+        code = """
+import os, signal, sys, threading
+sys.path.insert(0, sys.argv[1])
+import runtime as r
+with r.job_signals() as (check, wait):
+    threading.Timer(.1, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    try:
+        wait(os.pidfd_open(os.getpid()), 10)
+    except r.JobCancelled as exc:
+        sys.exit(0 if exc.args == (signal.SIGTERM,) else 1)
+    sys.exit(2)
+"""
+        sp.run(['/usr/bin/python3', '-IBS', '-c', code, BASE], timeout=4, check=True)
+
+    def test_exited_helper_does_not_prove_job_stopped(self):
+        proc = Mock()
+        proc.poll.return_value = -signal.SIGTERM
+        gate = Mock()
+        gate.name = TAG
+        with patch.object(r, 'group', return_value=(123, True)), patch.object(sp, 'run') as stop, \
+                patch.object(r, 'submit') as release:
+            r.finish_job(proc, gate, 'approval')
+            stop.assert_called_once_with([r.CTL, 'stop', TAG + '.service'], env=p.ENV, timeout=10, check=True)
+            release.assert_called_once_with('release', 'approval')
+
+    def test_lost_terminal_does_not_interrupt_cleanup(self):
+        proc, gate = Mock(), Mock()
+        proc.poll.return_value = None
+        gate.name = TAG
+        gate.unlink.side_effect = OSError('busy')
+        with patch.object(sys, 'stderr') as err, patch.object(sp, 'run') as stop, \
+                patch.object(r, 'submit') as release:
+            err.write.side_effect = OSError('terminal closed')
+            stop.side_effect = sp.TimeoutExpired('systemctl', 10)
+            r.finish_job(proc, gate, 'approval')
+            stop.assert_called_once()
+            release.assert_called_once_with('release', 'approval')
+
     def test_release_after_stop_error(self):
         proc = Mock()
         proc.poll.return_value = None

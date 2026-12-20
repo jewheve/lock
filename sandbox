@@ -324,6 +324,14 @@ def resolvers(data):
             break
     return b''.join(addresses)
 
+def check_usr_alias(alias, source):
+    # A bind mount can name the same directory without resolving to the same
+    # path. Only the /usr tree is imported, so require matching mount flags too.
+    check(os.path.samefile(alias, source),
+          f'requires merged /usr: {alias} and {source} are different directories')
+    check(os.statvfs(alias).f_flag == os.statvfs(source).f_flag,
+          f'incompatible mount flags for {alias} and {source}')
+
 def construct(command, files, gui, bundle, exec_file, fds, network):
     uid, gid = os.getuid(), os.getgid()
     check(uid != 0 and gid != 0 and os.geteuid()==uid and os.getegid()==gid,
@@ -361,8 +369,7 @@ def construct(command, files, gui, bundle, exec_file, fds, network):
         a.extend(['--ro-bind-fd',str(fd),bundle])
     for part in ('bin','sbin','lib','lib64'):
         if os.path.isdir('/'+part):
-            check(os.path.realpath('/'+part)==os.path.realpath('/usr/'+part),
-                  'requires merged /usr for /'+part)
+            check_usr_alias('/'+part, '/usr/'+part)
             a.extend(['--symlink','usr/'+part,'/'+part])
     if gui:
         a.remove('--disable-userns')

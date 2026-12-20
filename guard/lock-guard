@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -125,9 +126,9 @@ def cli(argv):
     elif a.command == 'run':
         try:
             return r.run_job(a)
-        except KeyboardInterrupt:
-            print('lock-guard job cancelled', file=sys.stderr)
-            return 130
+        except r.JobCancelled as cancelled:
+            r.job_warning('lock-guard job cancelled')
+            return 128 + cancelled.args[0]
 
 
 def main(argv):
@@ -162,6 +163,8 @@ def main(argv):
 
 
 if __name__ == '__main__':
+    # An inherited SIG_IGN can discard a helper's exit status.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     try:
         sys.exit(main(sys.argv[1:]))
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError, OverflowError) as exc:
