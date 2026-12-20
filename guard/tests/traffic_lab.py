@@ -7,7 +7,6 @@ import errno
 import os
 from pathlib import Path
 import re
-import runpy
 import socket
 import subprocess as sp
 import sys
@@ -141,22 +140,6 @@ def check_ipv6(control, udp6, loop6, *, blocked):
     nf.need(receive(loop6) == expected, 'unexpected IPv6 loopback result')
 
 
-def legacy_baseline(control, udp6, loop6):
-    # Exercise the real legacy generator only inside the isolated lab. Remove
-    # that table and prove connectivity again before installing lock-guard.
-    nf.need(ns('self') != ns(1), 'refusing to test on host')
-    legacy = runpy.run_path(str(ROOT.parent / 'allow-network'))
-    cfg = legacy['validate'](dict(owner='alice', interface='lgtest', gateway='10.0.0.1',
-                                  local=['10.0.0.0/24'], dns='1.1.1.1'))
-    p.nft(['-f', '-'], legacy['baseline'](cfg).encode('ascii'))
-    try:
-        check_ipv6(control, udp6, loop6, blocked=True)
-    finally:
-        p.nft(['delete', 'table', 'inet', legacy['TABLE']])
-    check_ipv6(control, udp6, loop6, blocked=False)
-    print('PASS legacy IPv6 input, output and loopback blocked between positive controls', flush=True)
-
-
 def incoming(control, server):
     control.sendall(b'connect')
     expect(control, b'connected')
@@ -179,7 +162,6 @@ def exercise(control, ident):
             listener(HOST6, 18081, socket.SOCK_DGRAM) as udp6, \
             listener('::1', 18081, socket.SOCK_DGRAM) as loop6:
         check_ipv6(control, udp6, loop6, blocked=False)
-        legacy_baseline(control, udp6, loop6)
         observe(control, first, b'first', b'X')
         observe(control, udp, b'udp', b'X', (PEER, 18081))
         observe(control, udp, b'other', b'X', (PEER, 18082))

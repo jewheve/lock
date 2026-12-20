@@ -15,6 +15,7 @@ import policy as p
 from nf import need
 
 GUARD = '/usr/local/sbin/lock-guard'
+REQUEST = '/usr/local/bin/allow-network'
 NETWORK = 'systemd-networkd.service'
 BOOT = 'lock-guard-boot.service'
 NEXT = Path('/etc/lock-guard/next.json')
@@ -150,8 +151,8 @@ print('REACHED', flush=True)
     argv = ['/usr/bin/python3', '-IS', '-c', workload, CLIENT]
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve(GUARD, [GUARD, 'run', '--user', 'labuser', '--ip', TARGET, '--port',
-                          '8080', '--seconds', '60', '--', *argv], p.ENV)
+        os.execve(REQUEST, [REQUEST, '--user', 'labuser', '--ip', TARGET, '--port',
+                            '8080', '--seconds', '60', '--', *argv], p.ENV)
     try:
         output = b''
         while b'Paste signature only > ' not in output:
@@ -187,7 +188,7 @@ print('REACHED', flush=True)
     finally:
         os.close(fd)
         checkpoint.unlink(missing_ok=True)
-    print('PASS signed child twice on 8080, wrong port denied, sibling UID 1200 and root denied during grant')
+    print('PASS allow-network requested a signed job, child twice on 8080, wrong port denied, sibling UID 1200 and root denied during grant')
 
 
 def exercise():
@@ -226,13 +227,13 @@ def exercise():
     # End the isolated VM trial with a planned owner shutdown. Status and a
     # fresh client must refuse service without implicitly reopening the socket.
     run('systemctl', 'stop', 'lock-guard.socket')
-    request = [GUARD, 'run', '--user', 'labuser', '--ip', TARGET, '--port', '8080',
+    request = [REQUEST, '--user', 'labuser', '--ip', TARGET, '--port', '8080',
                '--seconds', '30', '--', '/usr/bin/true']
     for command in ([GUARD, 'status'], request):
         result = sp.run(command, capture_output=True, env=p.ENV, timeout=15)
         need(result.returncode == 1 and b'owner socket inactive' in result.stderr and
              not active('lock-guard.socket'), 'missing owner did not stop client')
-    print('PASS status and new job refused after owner shutdown, socket stayed inactive')
+    print('PASS status and allow-network refused after owner shutdown, socket stayed inactive')
     NEXT.rename('saved-next')
     print('PASS disable staged, live policy unchanged')
 
@@ -251,6 +252,14 @@ def disabled():
     need(active(BOOT) and active(NETWORK), 'signed disable failed')
     need(b'lock_guard' not in run('nft', 'list', 'tables'), 'guard still installed')
     need(sp.run([GUARD, 'status'], timeout=10).returncode != 0, 'unexpected active guard')
+    before = run('nft', '-s', 'list', 'ruleset')
+    result = sp.run([REQUEST, '--user', 'labuser', '--ip', TARGET, '--port', '8080',
+                     '--seconds', '30', '--', '/usr/bin/true'], capture_output=True,
+                    env=p.ENV, timeout=15)
+    need(result.returncode == 1 and b'no verified guard' in result.stderr,
+         'client did not refuse disabled guard')
+    need(run('nft', '-s', 'list', 'ruleset') == before, 'client changed rules after disable')
+    print('PASS allow-network refused disabled guard without changing rules')
     print('PASS Test 2 completed all guest boots including signed disable')
 
 

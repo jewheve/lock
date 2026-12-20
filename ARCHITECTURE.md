@@ -4,11 +4,11 @@ The project targets IPv4 only. The [IPv6 policy](NETWORK-GUARD.md#ipv6-policy) d
 
 ## Independent tools
 
-**Decision.** Separate host policy enforcement from temporary grant requests. The [network guard](NETWORK-GUARD.md) and `sandbox` must each work independently. A live `allow-network` grant depends on the guard. The [legacy combined tool](allow-network) still shares both roles. The [standalone candidate](guard/README.md) includes a separate short-lived worker and a dedicated client command. See [validation limits](guard/VALIDATION.md).
+**`lock-guard` is the only network guard.** It owns the [host policy](NETWORK-GUARD.md) and the grant lifecycle. The client submits requests through the guard's fixed `run` command. The guard and sandbox work independently.
 
 - [`sandbox`](sandbox) confines one program and its children. Under the adopted design, each job starts without Internet or LAN access. The user can opt into either or both for that job without changing the host firewall.
 - The network guard enforces the [host defaults](NETWORK-GUARD.md#planned-host-policy) for Internet, LAN and host loopback, including for jobs outside the sandbox. The guard owns firewall changes and validates exceptions. It can enforce its policy without a grant client.
-- [`allow-network`](allow-network) requests a signed, time-limited exception for one job. The client must refuse to launch that job if the guard is inactive or cannot verify its policy. Preview and signing do not require a running guard.
+- [`allow-network`](allow-network) requests a signed, time-limited exception for one job. The client must refuse to launch that job if the guard is inactive or cannot verify its policy. The client can preview a request offline. Signing happens separately on the trusted signer.
 
 **When combined, both policies must permit a connection.** Under the default host policy, a LAN-only sandbox with an Internet-only grant gets neither. If the sandbox detects that a required grant is missing, it should direct the user to `allow-network`. Detection is only a hint. It must never authorize traffic, widen a request or silently invoke the other tool.
 
@@ -30,7 +30,7 @@ Keep a private network namespace for each offline job. Let [Bubblewrap configure
 
 Keep the local Unix socket pairs needed for IPC. Prevent the job from inheriting or receiving open IP sockets, since a socket creation filter cannot revoke an existing descriptor. If the launcher cannot enforce the requested isolation, it must stop before starting the program.
 
-**Current behavior differs.** The legacy guard drops IP loopback traffic. The standalone guard blocks IPv6 in both directions and its sample policy allows IPv4 loopback. The sandbox blocks IPv6 socket creation. It shares the host network namespace and can reach IPv4 listeners when the host firewall permits it.
+**Current behavior differs.** The guard blocks IPv6 in both directions and its sample policy allows IPv4 loopback. The sandbox blocks IPv6 socket creation. It shares the host network namespace and can reach IPv4 listeners when the host firewall permits it.
 
 ## Sandbox threat model
 
@@ -40,7 +40,7 @@ For example, a compromised document reader should be able to read the copy suppl
 
 The launcher rejects root. Before starting the program, it checks that the user and group IDs match the caller's nonzero IDs, that the process has dropped its capabilities and that [`no_new_privs`](https://docs.kernel.org/userspace-api/no_new_privs.html) and the selected seccomp filter are active. If a check fails, the program never starts.
 
-**Root workloads are outside this model.** The sandbox relies on a trusted kernel and host administrator. It offers no containment guarantee after an attacker gains host root. The separate `allow-network --root` option runs a trusted package manager outside the sandbox.
+**Root workloads are outside this model.** The sandbox relies on a trusted kernel and host administrator. It offers no containment guarantee after an attacker gains host root. The guard rejects root jobs.
 
 ## Network threat model
 
@@ -65,30 +65,18 @@ If the kernel or the entire guest is untrusted, enforce restrictions independent
 
 ## Current boundaries
 
-**Goal 2 is partly implemented.** The active guard denies IP traffic by default, but host administrators can still remove its rules. It also relies on the local kernel, systemd and routing.
-
-| Control | What the current code enforces |
-| --- | --- |
-| Scope | `preflight()` requires the [network namespace](https://man7.org/linux/man-pages/man7/network_namespaces.7.html) of PID 1. The guard affects other jobs in that namespace too. Inside a VM it applies to the guest. |
-| Default policy | `baseline()` generates nftables rules that drop input, output and forwarded traffic by default. The input chain accepts established IPv4 TCP and UDP replies on the configured interface. |
-| Outbound traffic | `permit()` matches the [socket's cgroup](https://github.com/gregkh/linux/blob/v7.3.9/net/netfilter/nft_socket.c#L41-L55), transport and destination scope. Even established outgoing traffic must match a live grant. There is no UID 0 exemption. |
-| Administration | `approve()` verifies job requests. `--unlock` follows a separate path with a local root prompt and no owner signature. A firewall manager can remove the table independently of either path. |
+The [fixed engine](guard/engine.nft) and signed owner policy govern the host network namespace. The owner chooses forwarding rules. The guard verifies its table, socket and active policy before admitting a job. [Test 2](guard/VALIDATION.md) documents the limits of protection against privileged processes.
 
 ### How a grant works
 
-Consider the [LAN-only example](README.md#preview-a-network-grant-without-privileges) for TCP to `10.0.0.20:8080`. A grant belongs to the job's sockets, so another job under the same UID gets no grant of its own.
-
-1. **Approve.** The owner signs the command, execution identity, executable hash, network scope, lifetime and guard generation. With `allow-network … sandbox …` the hashed executable is the sandbox launcher.
-2. **Install.** A runner waits inside a transient systemd service. The launcher records a pending grant, installs timed rules and reads them back. It releases the runner only after checking the [same cgroup](https://github.com/systemd/systemd/issues/22527) is still populated. The runner rechecks its identity, cgroup and executable hash before execution.
-3. **Expire and clean up.** Each rule depends on a timed protocol set. On exit the launcher removes the grant. After interruption, `--reap` reconciles recorded transactions once the corresponding cgroups disappear.
-
-`describe()` checks protocols, timers and rule handles. It does not independently compare the returned cgroup, address or port with the signed request. `inspect()` compares saved fingerprints at specific checkpoints. A later mismatch can stop a new launch, but the check cannot prevent a firewall change or undo traffic already sent.
+1. `allow-network` parses the [request](README.md#preview-a-network-grant-without-privileges). A preview ends locally. A live request replaces the client process with the installed `lock-guard run` command, using local administrative authentication when needed.
+2. The guard verifies its status and starts a waiting service for the non-root account. The trusted signer reviews the job's arguments, executable digest, identity, cgroup, endpoint, lifetime, host, boot and policy. For a sandboxed job, the digest covers the sandbox launcher.
+3. The guard worker verifies the signed approval, consumes it once and inserts a timed element into the TCP or UDP set. The guard opens the launch gate only after readback and another cgroup check. The runner rechecks identity and executable content before execution.
+4. The guard requests early removal on exit. Kernel expiry limits the exception if cleanup fails. No request installs the baseline, changes forwarding or starts an inactive guard.
 
 ## What remains for Goal 2
 
-The launcher currently writes nftables rules for every grant. Linux [checks `CAP_NET_ADMIN`](https://github.com/gregkh/linux/blob/v7.3.9/net/netfilter/nfnetlink.c#L650-L666) for firewall administration through Netfilter netlink. Restricting access to the `nft` executable alone would leave that authority intact.
-
-The open question is how to reserve rule updates for a trusted component that verifies owner approval. Recovery needs separate authorization so that a root job cannot use it to turn off the guard. The [acceptance tests](#acceptance-tests) cover both rejection and recovery.
+Protect the service manager, verifier, signing keys and owner socket independently. Recovery and boot integrity still require [deployment evidence](guard/ACCEPTANCE.md).
 
 ## Proposed relay for one TCP stream
 
@@ -113,7 +101,7 @@ flowchart TD
 
 ## Proposed boot policy
 
-The internal `--boot` path checks for PID 1 as the parent, an invocation ID and a root-owned opt-in file. It does not verify a signed boot policy. The following design would make a trusted one-shot loader responsible for verifying and installing the policy before networking becomes usable.
+The boot service verifies a staged, signed policy before the configured network manager starts. A trusted boot chain must also protect the verifier and prevent earlier network activation. The following diagram describes that target.
 
 ```mermaid
 flowchart TD
@@ -145,14 +133,14 @@ Both locks protect the loaded security policy. Neither locks nftables automatica
 
 ## Acceptance tests
 
-Use a [disposable VM with console recovery](README.md#network-lab-procedure). Confirm the test endpoints work before activation. Observe external traffic outside the guest and check loopback at listeners inside each network namespace. These are expected outcomes. The automated suite does not verify live firewall behavior.
+Use a [disposable VM with console recovery](README.md#network-lab-procedure). Confirm the test endpoints work before activation. Observe external traffic outside the guest and check loopback at listeners inside each network namespace. These are expected outcomes. The isolated packet and boot labs cover a subset of these cases.
 
 | Stage | Pass condition |
 | --- | --- |
 | Current guard, no grant | Ordinary and root jobs cannot reach the test listener over the guarded IP path. |
 | Current guard, LAN-only grant | Only the approved job reaches TCP port 8080 on the test host. Another job under the same UID, a second port, UDP and a public IPv4 endpoint remain blocked. |
-| Current guard, expiry | Outgoing packets stop matching after expiry, including those on an established connection. Test with the guard still installed. Trial rollback removes the entire guard. |
-| Independent operation, planned | The guard enforces its baseline without the client or sandbox. The sandbox runs without either network component. When the guard is inactive or cannot be verified, the client reports the failure without launching the job or changing the host policy. |
+| Current guard, expiry | Outgoing packets stop matching after expiry, including those on an established connection. Test with the guard still installed. |
+| Independent operation | The guard enforces its baseline without the client or sandbox. The sandbox runs without either network component. When the guard is inactive or cannot be verified, the client reports the failure without launching the job or changing the host policy. |
 | Policy composition, planned | Under the default host policy, a LAN-only sandbox and an Internet-only grant permit no off-host connection. Ending the grant leaves the guard active. |
 | Independent host settings, planned | Check all eight combinations of Internet, LAN and host loopback permissions without grants. Changing one choice leaves both others unchanged for ordinary and root jobs. |
 | Host loopback, planned | With the default guard policy and no grants, ordinary and root jobs outside the sandbox can reach host loopback listeners. Internet and LAN traffic stays blocked. |

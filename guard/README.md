@@ -6,7 +6,7 @@ Experimental build for review, 20 December 2026. Start in a disposable VM with a
 
 ## What the guard does
 
-The guard manages one nftables table, `inet lock_guard`, in the system network namespace. The owner writes native nftables rules and signs each revision on a trusted machine. systemd opens a Netfilter socket and holds its file descriptor between short-lived worker processes. The kernel filters packets and expires temporary grants. No guard process stays running while idle. The socket unit stays active, and the client waits for a temporary job until it finishes.
+`lock-guard` is the only network guard. [`allow-network`](../allow-network) only submits job requests to it. The guard manages one nftables table, `inet lock_guard`, in the system network namespace. The owner writes native nftables rules and signs each revision on a trusted machine. systemd opens a Netfilter socket and holds its file descriptor between short-lived worker processes. The kernel filters packets and expires temporary grants. No guard process stays running while idle. The socket unit stays active, and the guard’s job launcher waits for the temporary job to finish.
 
 | Scope | Behavior of the supplied policy |
 | --- | --- |
@@ -29,7 +29,7 @@ An administrator who can replace the verifier or trusted keys, control PID 1, pa
 - Run systemd as PID 1. The target is systemd 257 with Netfilter Netlink socket support and a `systemd-run` that accepts `--expand-environment=no`. Avoid containers that share the host network namespace.
 - Install Python 3.12 or later at `/usr/bin/python3` with `os.unshare` and glibc. There are no pip dependencies. The guard expects `/usr/sbin/nft` with JSON, both table flags and concatenated key types, and `/usr/bin/ssh-keygen` with SSHSIG support. Tests also require make, a C compiler and recent Linux headers.
 - Keep the signer's clock close to the host clock. Use a static IPv4 address for the first trial. Have a way to transfer files and signatures while disconnected.
-- Keep the legacy `allow-network --lock` lab disabled while using this guard. Use `lock-guard run` for temporary grants. The `sandbox` tool remains independent. A network grant provides no file isolation.
+- Use `allow-network` for temporary requests. Only `lock-guard` can authorize and apply a grant. The `sandbox` tool remains independent. A network grant provides no file isolation.
 
 Install dependencies while the machine still has network access. On Debian 13 or an Ubuntu release with compatible packages, start with the following commands.
 
@@ -75,11 +75,11 @@ sudo systemd-run --unit="$unit.service" --slice=system.slice --service-type=exec
   --wait --pipe --collect /usr/bin/python3 -IBS "$PWD/../tests/test_2.py" --traffic
 ```
 
-The lab requires working IPv6 in the test namespaces. It proves delivery on the link and `::1`, checks the legacy baseline, removes it and proves delivery again. It then verifies that the standalone guard denies inbound UDP, new outbound UDP, tracked UDP replies and loopback over IPv6 before, during and after an IPv4 grant. Static neighbor entries keep these checks independent of neighbor discovery.
+The lab requires working IPv6 in the test namespaces. It proves delivery on the link and `::1` before installing the guard. It then verifies that the standalone guard denies inbound UDP, new outbound UDP, tracked UDP replies and loopback over IPv6 before, during and after an IPv4 grant. Static neighbor entries keep these checks independent of neighbor discovery.
 
 For IPv4, replies to both new and existing inbound TCP connections must pass. UDP must fail before a grant, after revocation and on the wrong port. Outbound TCP data must stop when the grant expires. Test real SSH, client approval and worker exit separately. Stop if any check fails.
 
-The [Test 2 workflow](../.github/workflows/guard-test-2.yml) also builds a disconnected Debian guest for the installed guard. It checks a signed job, concurrent denial, networkd dependencies and signed disablement over four boots. See [reproduction instructions](VALIDATION.md#reproduce-and-review). The worker permits up to 32 starts per 10 seconds to accommodate short jobs. Each job normally requests status, admission and release. A failed owner check refuses the request before dispatch.
+The [Test 2 workflow](../.github/workflows/guard-test-2.yml) also builds a disconnected Debian guest for the installed guard. It submits a signed job through the installed `allow-network` client and checks concurrent denial, networkd dependencies, owner loss and signed disablement over four boots. See [reproduction instructions](VALIDATION.md#reproduce-and-review). The worker permits up to 32 starts per 10 seconds to accommodate short jobs. Each job normally requests status, admission and release. A failed owner check refuses the request before dispatch.
 
 ## 2. Create two keys on the owner's machine
 
@@ -97,7 +97,7 @@ Transfer only `lock-admin.pub` through a trusted channel for initial enrollment.
 
 ## 3. Install the files without activating the guard
 
-Check that the target paths are free of conflicting installations. Preview the installation as an unprivileged user.
+The installer includes `/usr/local/bin/allow-network`. Check that the target paths are free of conflicting installations. [Retire any previous combined installation](../README.md#migrating-older-installations) before replacing its executable. Preview the installation as an unprivileged user.
 
 ```sh
 stage_dir="$(mktemp -d)"
@@ -184,11 +184,11 @@ Both status checks should show `owned` with the same policy digest, owner port I
 Set up an unprivileged account named `alice` and an HTTP listener on the lab network, or adjust the example to match your setup. Approval requires a local terminal. Keep secrets out of command arguments. The signature covers the initial executable's identity, digest and arguments. Files that the program loads later may change independently.
 
 ```sh
-sudo /usr/local/sbin/lock-guard run --user alice --ip 192.168.50.20 \
+sudo /usr/local/bin/allow-network --user alice --ip 192.168.50.20 \
   --port 8080 --proto tcp --seconds 30 -- /usr/bin/curl http://192.168.50.20:8080/
 ```
 
-The client creates a transient service that waits for approval. Copy the challenge to the owner's machine. Enter the active policy digest saved from the signer. A staged revision may differ from the running one.
+The client passes this request to `lock-guard run`. The guard verifies its active policy and creates a transient service that waits for approval. Copy the challenge to the owner's machine. Enter the active policy digest saved from the signer. A staged revision may differ from the running one.
 
 ```sh
 read -r POLICY
@@ -197,9 +197,9 @@ read -r POLICY
 
 Review the fields and return only the signature within 150 seconds. The worker consumes the approval before modifying the set. If the outcome is unclear, investigate before making another request. The signing machine opens no general session and keeps its passphrase local.
 
-The worker inserts the cgroup ID, destination address and port into a timed kernel set for TCP or UDP. It checks the remaining lifetime before the client lets the job start. Packets that rely on a grant need a matching set element even on an established connection. The owner's general allow rules continue to apply after a grant expires.
+The worker inserts the cgroup ID, destination address and port into a timed kernel set for TCP or UDP. It checks the remaining lifetime before the guard lets the job start. Packets that rely on a grant need a matching set element even on an established connection. The owner's general allow rules continue to apply after a grant expires.
 
-The client attempts early removal on job exit and may stop a job that runs past the deadline. Expiry follows the kernel clock. Restoring a VM snapshot can affect that clock and the grant state. This client accepts no DNS names, wildcard grants or root jobs.
+The guard attempts early removal on job exit and may stop a job that runs past the deadline. Expiry follows the kernel clock. Restoring a VM snapshot can affect that clock and the grant state. This client accepts no DNS names, wildcard grants or root jobs.
 
 ## 7. Change the policy or disable the guard
 
@@ -249,6 +249,7 @@ For normal removal, sign and stage a disable revision, complete that boot and co
 
 | Path | Purpose |
 | --- | --- |
+| `/usr/local/bin/allow-network` | Request-only client |
 | `/usr/local/sbin/lock-guard` and `/usr/local/lib/lock-guard/` | Symlink, executable, modules and engine |
 | `/etc/systemd/system/lock-guard{.socket,.service,-boot.service}` | Three system units |
 | `/etc/lock-guard/identity.json` and `/etc/lock-guard/next.json` | Enrollment identity and next-boot package |

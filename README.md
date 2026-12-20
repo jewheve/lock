@@ -1,22 +1,22 @@
 # lock
 
-Experimental Linux tools for confining programs and controlling outbound connections. Start with [a sandbox self-check](#try-the-sandbox) or [a network preview](#preview-a-network-grant-without-privileges). Both run as an ordinary user and leave the host firewall unchanged.
+**One network guard, `lock-guard`.** It enforces host policy and decides whether a signed request can run. `allow-network` only requests temporary access. `sandbox` confines programs and their children. Start with [a sandbox self-check](#try-the-sandbox) or [a network preview](#preview-a-network-grant-without-privileges). Both run as an ordinary user and leave the host firewall unchanged.
 
 **IPv4 only.** The lock project and its tools do not support IPv6. The project’s default policy denies both inbound and outbound IPv6 traffic, including loopback. Temporary grants apply only to IPv4.
 
 > [!IMPORTANT]
-> **Upgrading an installed guard?** The fixed engine has changed. [Sign and stage the next revision](guard/README.md#upgrading-the-fixed-engine) before rebooting. Existing installations keep their current live rules until activation.
+> **Upgrading an installed guard?** If your version predates IPv6 enforcement, [sign and stage the next revision](guard/README.md#upgrading-the-fixed-engine) before rebooting. Replacing the request client alone leaves the engine digest unchanged.
 
 | Tool | Use it for | Network behavior |
 | --- | --- | --- |
 | [`sandbox`](#try-the-sandbox) | Limit access to files, processes and system calls for a program and its children. | Denies IPv6 socket creation in CLI and GUI mode. IPv4 uses the host network. |
 | [`lock-guard`](guard/README.md) | Stage a signed host policy and grant one job temporary access to an IPv4 address, port and protocol. | Drops host IPv6 input and output before any exceptions. The supplied policy allows IPv4 loopback and tracked replies. |
-| [`allow-network`](#preview-a-network-grant-without-privileges) | Preview rules or try the original combined guard and grant client. | The active legacy guard blocks IP loopback, inbound SSH and forwarding. It trusts host administrators. |
+| [`allow-network`](#preview-a-network-grant-without-privileges) | Preview a request or submit it to the active guard. | Requests one IPv4 address, port and protocol for a limited time. Cannot activate the guard or edit firewall rules. |
 
 > [!WARNING]
-> Keep the two network labs separate. Use a disposable VM with console access and a tested snapshot for live changes. Follow the [standalone guard guide](guard/README.md) for `lock-guard` or the [legacy procedure](#network-lab-procedure) for `allow-network`.
+> For live tests, use a disposable VM with console access and a tested snapshot. Follow the [guard guide](guard/README.md) for installation, signed activation and recovery.
 
-See [IPv6 enforcement by tool](NETWORK-GUARD.md#ipv6-policy) for the scope of each control. A grant leaves the program's file access unchanged. You can run `allow-network … sandbox …` in the legacy lab to combine restrictions. A program can send anything it can read to a permitted destination.
+See [IPv6 enforcement by tool](NETWORK-GUARD.md#ipv6-policy) for the scope of each control. A grant leaves the program's file access unchanged. You can run `allow-network … sandbox …` to combine restrictions. A program can send anything it can read to a permitted destination.
 
 ## What the tests establish
 
@@ -48,67 +48,36 @@ The scripts use `/usr/bin/python3 -IS` and the standard library. The sandbox nee
 
 ## Preview a network grant without privileges
 
-Save this example as `host.json`. Previewing rules needs no root access, signer or running systemd service. It prints the rules without changing the firewall. Grant previews use a placeholder service name.
-
-```json
-{
-  "owner": "alice",
-  "interface": "eth0",
-  "gateway": "10.0.0.1",
-  "local": ["10.0.0.0/24"],
-  "dns": "1.1.1.1"
-}
-```
+Preview one job as an ordinary user. The client prints JSON locally. It needs no running guard, signer or administrative privileges for a preview.
 
 ```sh
-./allow-network --preview host.json
-./allow-network --preview host.json -l 10.0.0.20 --only --protocol tcp --port 8080 --ttl 20
+./allow-network --preview --ip 10.0.0.20 --port 8080 --proto tcp --seconds 20 -- /usr/bin/curl http://10.0.0.20:8080/
 ```
-
-The first command prints the default policy. The second adds a 20-second grant for TCP to `10.0.0.20:8080`. **Keep `--only` for a LAN-only grant.** Omitting it here also permits public IPv4 TCP on any port.
-
-| Option | Effect on a job |
-| --- | --- |
-| No destination options | Allows public IPv4 TCP and UDP via the configured gateway, excluding the listed local networks and reserved ranges. |
-| `-l IP` | Adds one private IPv4 address in a configured LAN. |
-| `--only` | Removes public access. Requires `-l`. |
-| `--port N` | Restricts the port on the LAN address only. Requires `-l`. |
-| `--protocol tcp` or `--protocol udp` | Applies to the whole grant. DNS has no special exemption. Use a numeric address for the LAN-only example. |
-| `--ttl N` | Sets the job lifetime in seconds, from 10 to 7200. The default is 600. Service startup uses some of that time. |
 
 ## Network lab procedure
 
-This lab applies to the current combined `allow-network` executable. For the standalone candidate follow [its own guide](guard/README.md).
+[Install and activate `lock-guard`](guard/README.md) in the test VM. Installation also places the request client in `/usr/local/bin`. As the job user, request the same endpoint from a local terminal.
 
-**Use a disposable VM with a local Linux virtual console and a tested snapshot.** By default the guard blocks SSH, DHCP, IP loopback, IPv6 and forwarded IP traffic. It can disconnect existing sessions. Keep it off remote machines and virtualization hosts. The trial timer can fail.
+```sh
+allow-network --ip 10.0.0.20 --port 8080 --proto tcp --seconds 20 -- /usr/bin/curl http://10.0.0.20:8080/
+```
 
-### Prepare before activation
+The client invokes only `/usr/local/sbin/lock-guard run` through `doas` or `sudo`. An administrator invoking the client directly must specify a non-root account with `--user`. The guard verifies its active policy and asks for a [signed job approval](guard/README.md#6-grant-temporary-access-to-one-job). If verification fails, the command stays stopped. The client has no fallback that runs the program itself.
 
-- Set up one static IPv4 uplink. Adapt `host.json` to a non-root owner, the interface name, a private gateway, all local prefixes and a public IPv4 resolver. Run both previews again. Verify that a test HTTP listener you control on a second machine is reachable before you activate the guard. This example uses `10.0.0.20:8080`.
-- The VM needs systemd 255 or newer, unified cgroup v2, nftables with socket cgroup matching, and OpenSSH with `ssh-keygen -Y` support. The combined example also needs the [sandbox dependencies](#try-the-sandbox) and `curl`.
-- Install `allow-network` as a root-owned executable in `/usr/local/bin`. For the combined example, install `sandbox` there too. Put the configuration in `/etc/allow-network/host.json` and one dedicated OpenSSH public key in `/etc/allow-network/owner.pub`. Use root-owned paths without group or world write permissions. Never make the scripts setuid or give them unrestricted privilege escalation rules.
-- Keep the Ed25519 private key on a separate trusted signer with the same revision of `allow-network`. Check both clocks and prepare a way to transfer the request and signature while the VM has no IP access. Hardware keys require support for `touch-required` and `verify-required`. A parser check cannot verify the physical authenticator.
+| Option | Request scope |
+| --- | --- |
+| `--ip` | One numeric unicast IPv4 address. `-l` and `--local` are aliases. |
+| `--port` | One required destination port from 1 to 65535. |
+| `--proto` | `tcp` by default or `udp`. Also accepts `--protocol`. |
+| `--seconds` | 10–7200 seconds, default 600. Also accepts `--ttl`. |
 
-### Run a short trial
+To confine the program as well, install the reviewed `sandbox` executable at `/usr/local/bin/sandbox` and request `-- sandbox curl …`. The launcher is the signed executable in this case. Keep secrets out of arguments. See [how a grant works](ARCHITECTURE.md#how-a-grant-works).
 
-The administrative examples use `doas`. The job launcher checks for `/usr/bin/doas` first and falls back to `/usr/bin/sudo` if it is absent.
+### Migrating older installations
 
-1. From a local virtual console (`/dev/ttyN`), run `doas /usr/local/bin/allow-network --probe`. It checks signer parsing and submits sample rules to `nft --check`. It sends no test packets.
-2. Run `doas /usr/local/bin/allow-network --trial` and read the confirmation prompt. The tool schedules guard removal after 180 seconds. Leave time to sign and finish the job. The default 600-second job cannot fit in a trial. Avoid `--lock` during testing because it has no rollback timer.
-3. As the configured owner, request the same scope you previewed. Administrative authentication and signed approval are separate steps.
+The request client replaces the old combined executable. Retire any active installation using its matching version and recovery procedure before replacing it. The installer refuses to overwrite the client while the old runtime marker exists. The new client has no firewall administration or signing commands. Use `lock-guard status` on the host and `lock-guard approve` on the trusted signer.
 
-   ```sh
-   /usr/local/bin/allow-network -l 10.0.0.20 --only --protocol tcp --port 8080 --ttl 20 sandbox curl --max-time 5 http://10.0.0.20:8080/
-   ```
-
-4. On the signer, run `./allow-network --sign /path/to/approval-key` and paste the challenge. Check the host, identity, arguments, destination, protocol, public access flag and lifetime. Return the signature only if the full request matches your intent. Approval expires after 150 seconds. The trial deadline still applies.
-5. Check `doas /usr/local/bin/allow-network --status` while the guard is active. Compare the result with what the [external listener observed](ARCHITECTURE.md#acceptance-tests). A successful status check alone cannot prove that a packet was blocked.
-
-### Recover from the console
-
-After interruption, wait for the service to exit. Use `doas /usr/local/bin/allow-network --reap` to reconcile recorded grants for departed groups. Once all grants and pending transactions are gone, `doas /usr/local/bin/allow-network --unlock` removes the guard after local confirmation. If identity checks fail or rollback leaves the VM in an unknown state, restore the snapshot. Keep the launcher version fixed while the guard is active.
-
-**Approval limits.** A signature covers the request, including the executable hash. In the combined example the hashed file is `sandbox`. The signature does not pin `curl` or every file it opens. The launcher starts the job in the account's home directory. Keep secrets out of arguments and requests. An unboxed command inherits standard streams. Treat `--root` as full administrative execution of a supported package manager. See [how a grant works](ARCHITECTURE.md#how-a-grant-works) for the checks and their limits.
+Replace old configuration-file previews with the request above. Specify a destination and port for every job. The old `--only` flag is redundant and accepted for compatibility. Omitting it never adds Internet access. Wildcard grants and root jobs are unsupported.
 
 ## Verification
 
@@ -124,12 +93,12 @@ For a machine without Bubblewrap or merged `/usr`, run the input checks with `/u
 | Tests | What they exercise |
 | --- | --- |
 | [Sandbox](tests/test_sandbox.py) | Real CLI launches, filter selection, resource limits, snapshots, terminal output and timeouts. |
-| [Network guard](tests/test_network.py) | Real previews and temporary Ed25519 signatures. Simulated firewall and service interactions cover rule checks, cgroup replacement, launch ordering and interrupted transactions. |
+| [Request client](tests/test_network.py) | Offline previews, exact arguments, account selection, rejected administrative commands and refusal when the guard is unavailable. |
 | [TCP relay experiment](tests/test_1.py) | A test-only filter blocks direct IP socket creation. A local relay exchanges bytes and closes on withdrawal or expiry. The control case uses the stock sandbox to reach loopback. |
 | [Standalone guard](guard/tests/test_guard.py) | Signed revisions, engine upgrades, approval checks, job launch, installation and Netlink messages. See the [build prerequisites](guard/README.md#requirements). |
 | [Test 2 · Guard ownership](tests/test_2.py) | Offline checks reject invalid controls and unexpected lab results. See the [lab guide](guard/README.md#1-test-before-installation) for the explicit ownership, traffic and boot modes. |
 
-[Live packet tests](ARCHITECTURE.md#acceptance-tests), service teardown and trial rollback need a separate lab. Hardware tokens, Wayland and AArch64 also need verification on suitable systems.
+[Live packet tests](ARCHITECTURE.md#acceptance-tests), signed job execution and boot recovery need a separate lab. Wayland and AArch64 also need verification on suitable systems.
 
 ## Engineering references
 

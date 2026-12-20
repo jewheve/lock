@@ -22,7 +22,7 @@ jobs:
         run: |
           (cd guard && sha256sum --check SHA256SUMS)
           make -C guard test
-      - name: Check network previews, signatures and recovery
+      - name: Check request-only client and guard handoff
         run: /usr/bin/python3 -IBS -m unittest discover -s tests -p test_network.py -v
       - name: Check file inputs independently of Bubblewrap
         run: /usr/bin/python3 -IBS -m unittest discover -s tests -p test_sandbox.py -k SnapshotTests -v

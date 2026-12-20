@@ -207,7 +207,7 @@ def activate(net):
     need(net.info() is None, 'existing table, refusing takeover')
     if msg['action'] == 'disable':
         return {'status': 'disabled by signed policy', 'revision': msg['revision']}
-    need(not (Path('/run/allow-network') / 'guard').exists(), 'legacy guard already running')
+    need(not (Path('/run/allow-network') / 'guard').exists(), 'previous allow-network installation still active')
     rows = plan(msg)
     head = p.parse(read(STORE / 'head.json'))
     need(head['compiled'] == p.sha(p.pack(rows)) and head['digest'] == p.sha(p.pack(msg)),

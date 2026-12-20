@@ -124,6 +124,20 @@ class Scope(unittest.TestCase):
             self.assertFalse(list((dest/'etc/systemd/system').glob('*.wants')))
             self.assertFalse(list((dest/'etc/lock-guard').iterdir()))
             self.assertIn(b'enroll', sp.check_output([str(installed), '--help'], env=p.ENV))
+            client = dest/'usr/local/bin/allow-network'
+            self.assertEqual(client.read_bytes(), (BASE.parent/'allow-network').read_bytes())
+            self.assertIn(b'--preview', sp.check_output([str(client), '--help'], env=p.ENV))
+
+    def test_install_preserves_client_needed_by_old_running_installation(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as d:
+            old = Path(d)/'run/allow-network/guard'
+            old.parent.mkdir(parents=True)
+            old.touch()
+            result = sp.run(['/usr/bin/make', '-C', BASE, 'DESTDIR='+d, 'install'],
+                            capture_output=True, env=dict(p.ENV, TMPDIR=d))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'Retire the previous', result.stderr)
+            self.assertFalse((Path(d)/'usr/local/bin/allow-network').exists())
 
     def test_untrusted_admin_action_not_dispatched(self):
         with patch.object(r, 'check_live', return_value={}), patch.object(r,'activate') as activate:

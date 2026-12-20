@@ -1,361 +1,142 @@
-"""Unprivileged tests. Never run a firewall or start a service."""
+"""Request-only client tests. Live admission runs in the disconnected boot lab."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
 from pathlib import Path
+import pwd
 import runpy
 import subprocess
 import sys
-import tempfile
 import unittest
-from unittest import mock
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+CLIENT = ROOT / 'allow-network'
+GUARD = '/usr/local/sbin/lock-guard'
+BOX = '/usr/local/bin/sandbox'
+ENDPOINT = ['--ip', '192.0.2.20', '--port', '8080']
+COMMAND = ['/usr/bin/echo', 'two words', '--status', '$HOME']
+LIVE = [*ENDPOINT, '--', *COMMAND]
 
 
-PROGRAM = Path(__file__).resolve().parents[1] / 'allow-network'
-net = runpy.run_path(str(PROGRAM))['main'].__globals__
-
-
-class SignerTests(unittest.TestCase):
+class Requests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.base = Path(directory.name)
-        self.key = self.base / 'owner'
-        subprocess.run([net['KEYGEN'], '-q', '-t', 'ed25519', '-N', '',
-                        '-f', self.key], check=True)
-        self.public = self.key.with_suffix('.pub').read_text()
+        self.main = runpy.run_path(str(CLIENT))['main']
+        self.exec = self.enterContext(patch.object(os, 'execv'))
+        self.uid = self.enterContext(patch.object(os, 'getuid', return_value=1000))
+        self.euid = self.enterContext(patch.object(os, 'geteuid', return_value=1000))
+        self.enterContext(patch.object(pwd, 'getpwuid', return_value=Mock(pw_name='alice')))
+        self.access = self.enterContext(patch.object(os, 'access', return_value=True))
 
-    def test_openssh_parses_and_verifies_the_same_key(self):
-        net['check_signer'](self.public, self.base)
-        message = request(protocol='tcp')
-        signature = subprocess.check_output(
-            [net['KEYGEN'], '-q', '-Y', 'sign', '-n', net['DOMAIN'], '-f', self.key],
-            input=message)
-        net['verify'](message, signature, self.public, self.base)
-        for modified in (request(protocol='udp'), request(), request(protocol='tcp', lan_port=80)):
-            with self.assertRaises(subprocess.CalledProcessError):
-                net['verify'](modified, signature, self.public, self.base)
+    def refuse(self, args, message, *, usage=True):
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as caught:
+            self.main(args)
+        if usage:
+            self.assertEqual(caught.exception.code, 2)
+        self.assertIn(message, err.getvalue() + str(caught.exception))
+        self.exec.assert_not_called()
 
-    def test_reject_multiple_owner_keys(self):
-        with self.assertRaises(ValueError):
-            net['keyline'](self.public + self.public)
+    def expected(self, command=COMMAND, proto='tcp', seconds='600'):
+        return [GUARD, 'run', '--user', 'alice', *ENDPOINT,
+                '--proto', proto, '--seconds', seconds, '--', *command]
 
-    def test_fido_options_are_mandatory(self):
-        line = net['keyline']('sk-ssh-ed25519@openssh.com AAAA')
-        self.assertIn(',touch-required,verify-required ', line)
+    def test_root_submits_only_run_and_preserves_argv(self):
+        self.uid.return_value = self.euid.return_value = 0
+        self.main(['--user', 'alice', *LIVE])
+        self.exec.assert_called_once_with(GUARD, self.expected())
 
-    def test_malformed_key_stops_probe_before_nft(self):
-        self.key.with_suffix('.pub').write_text('ssh-ed25519 AAAA\n')
-        nft = mock.Mock()
-        with mock.patch.dict(net, CFG=self.base, RUN=self.base, preflight=mock.Mock(), nft=nft):
-            with self.assertRaisesRegex(ValueError, 'OpenSSH rejected'):
-                net['probe']({})
-        nft.assert_not_called()
+    def test_doas_invokes_guard_for_calling_user(self):
+        self.main(LIVE)
+        self.exec.assert_called_once_with('/usr/bin/doas', ['/usr/bin/doas', *self.expected()])
+
+    def test_sudo_preserves_exact_scope(self):
+        self.access.side_effect = lambda path, mode: path in (GUARD, '/usr/bin/sudo')
+        self.main(['-l', '192.0.2.20', '--only', '--port', '8080', '--ttl', '10',
+                   '--protocol', 'udp', *COMMAND])
+        self.exec.assert_called_once_with('/usr/bin/sudo', ['/usr/bin/sudo', '-k', '--',
+                                          *self.expected(proto='udp', seconds='10')])
+
+    def test_both_sandbox_forms_submit_the_same_command(self):
+        for args in (['--boxed', *LIVE], [*ENDPOINT, 'sandbox', *COMMAND]):
+            self.exec.reset_mock()
+            self.main(args)
+            self.exec.assert_called_once_with('/usr/bin/doas', ['/usr/bin/doas',
+                                               *self.expected([BOX, *COMMAND])])
+
+    def test_preview_is_offline(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.main(['--preview', *LIVE]), 0)
+        self.assertEqual(json.loads(output.getvalue()),
+                         dict(user='alice', ip='192.0.2.20', port=8080,
+                              proto='tcp', seconds=600, argv=COMMAND))
+        self.exec.assert_not_called()
+        self.access.assert_not_called()
+
+    def test_missing_guard_or_local_authorization_stops(self):
+        self.access.return_value = False
+        self.refuse(LIVE, 'lock-guard unavailable', usage=False)
+        self.access.side_effect = lambda path, mode: path == GUARD
+        self.refuse(LIVE, 'doas or sudo required', usage=False)
+
+    def test_no_fallback_when_guard_exec_fails(self):
+        self.uid.return_value = self.euid.return_value = 0
+        self.exec.side_effect = FileNotFoundError(GUARD)
+        with self.assertRaises(FileNotFoundError):
+            self.main(['--user', 'alice', *LIVE])
+        self.exec.assert_called_once_with(GUARD, self.expected())
+
+    def test_no_administrative_or_signer_operations(self):
+        for flag in ('--lock', '--unlock', '--trial', '--boot', '--expire', '--probe',
+                     '--status', '--sign', '--reap', '--root', '--stage', '--disable'):
+            with self.subTest(flag=flag):
+                self.refuse([*ENDPOINT, flag, '--', *COMMAND], 'unrecognized arguments')
+
+    def test_invalid_or_ambiguous_scope(self):
+        for ip in ('::1', '::ffff:192.0.2.1', '2001:db8::1', 'example.org', '10.0.0.0/24'):
+            self.refuse(['--ip', ip, '--port', '80', *COMMAND], 'invalid IPv4Address')
+        for ip in ('127.0.0.1', '224.0.0.1', '0.0.0.0', '169.254.0.1'):
+            self.refuse(['--ip', ip, '--port', '80', *COMMAND], 'unicast IPv4')
+        for port in ('0', '65536'):
+            self.refuse(['--ip', '192.0.2.20', '--port', port, *COMMAND], 'expected port')
+        for seconds in ('9', '7201'):
+            self.refuse(['--seconds', seconds, *LIVE], 'duration')
+        for args in (['-l', '10.0.0.1'], ['--port', '80'], ['--ttl', '20', '--seconds', '30'],
+                     ['--proto', 'udp', '--protocol', 'tcp']):
+            self.refuse([*args, *LIVE], 'duplicate option')
+        self.refuse(['--proto', 'both', *LIVE], 'invalid choice')
+        self.refuse(['--ip', '192.0.2.20', *COMMAND], '--port')
+        self.refuse(ENDPOINT, 'provide a program')
+        self.refuse([*ENDPOINT, './local'], 'absolute path')
+
+    def test_account_selection(self):
+        self.refuse(['--user', 'bob', *LIVE], 'own account')
+        self.euid.return_value = 0
+        self.refuse(LIVE, 'setuid')
+        self.uid.return_value = 0
+        for opt in ([], ['--user', 'root'], ['--user', '0']):
+            self.refuse([*opt, *LIVE], 'non-root job account')
+
+    def test_guard_parses_the_request_and_propagates_refusal(self):
+        # Use the real guard CLI and status path, stopping at its worker boundary.
+        self.uid.return_value = self.euid.return_value = 0
+        self.main(['--user', 'alice', *LIVE])
+        argv = self.exec.call_args.args[1]
+        self.enterContext(patch.object(sys, 'path', sys.path.copy()))
+        cli = runpy.run_path(str(ROOT/'guard/lock-guard'))['cli']
+        runtime = cli.__globals__['r']
+        with patch.object(runtime, 'prepare'), patch.object(runtime, 'submit',
+                side_effect=ValueError('no verified guard')) as submit, \
+                patch.object(subprocess, 'Popen') as launch, self.assertRaisesRegex(ValueError, 'no verified guard'):
+            cli(argv[1:])
+        submit.assert_called_once_with('status')
+        launch.assert_not_called()
 
 
-CONFIG = dict(owner='alice', interface='eth0', gateway='10.0.0.1',
-              local=['10.0.0.0/24'], dns='1.1.1.1')
-TAG = 'an' + 'a' * 24
-TOKEN = 'b' * 32
-
-
-def request(**options):
-    doc = dict(domain=net['DOMAIN'], nonce='c' * 64, issued=100, host='lab',
-               argv=['/usr/bin/ssh', '10.0.0.20'], root=False, owner='alice',
-               uid=1000, network=CONFIG, lan='10.0.0.20', lan_port=22, internet=False,
-               seconds=30, display='wayland-0', guard='d' * 64, generation=TOKEN,
-               trial=True, executable_sha256='e' * 64)
-    return net['pack'](dict(doc, **options))
-
-
-def grant(*values, expires=26):
-    elements = [{'elem': dict(val=v, timeout=30, expires=expires)} for v in values]
-    return [{'set': dict(name=TAG, type='inet_proto', flags=['timeout'], elem=elements)},
-            {'rule': dict(chain='tickets', comment=TAG, handle=23)}]
-
-
-class TransportTests(unittest.TestCase):
-    def test_restricted_grant(self):
-        for selected, excluded in [('tcp', 'udp'), ('udp', 'tcp')]:
-            with self.subTest(selected):
-                script = net['permit'](TAG, '10.0.0.20', False, 22, 30, selected)
-                self.assertIn(selected + ' timeout 30s', script)
-                self.assertNotIn(excluded, script)
-                self.assertEqual(script.count('meta l4proto @' + TAG), 2)
-                self.assertIn('ip daddr 10.0.0.20 th dport 22 accept', script)
-                self.assertIn('jump wan4', script)
-                doc = net['challenge'](request(protocol=selected), now=100)
-                self.assertEqual(doc['protocol'], selected)
-
-    def test_existing_dual_protocol_grant(self):
-        self.assertNotIn('protocol', net['challenge'](request(), now=100))
-        script = net['permit'](TAG, None, False, None)
-        self.assertIn('tcp timeout 600s, udp timeout 600s', script)
-        self.assertNotIn('protocol', net['describe'](grant(6, 17), 1, 30))
-
-    def test_invalid_protocol_is_never_defaulted(self):
-        for invalid in (None, 'TCP', 'both', '', 6, ['tcp']):
-            with self.subTest(invalid), self.assertRaises(ValueError):
-                net['challenge'](request(protocol=invalid), now=100)
-        with self.assertRaises(ValueError):
-            net['permit'](TAG, None, False, None, protocol='anything')
-
-    def test_verify_exact_transport_and_expiry(self):
-        for values in [(), (17,), (6, 17), ('tcp', 'tcp')]:
-            with self.subTest(values), self.assertRaises(ValueError):
-                net['describe'](grant(*values), 1, 30, 'tcp')
-        for expires in (0, -1, 31, True):
-            with self.subTest(expires), self.assertRaises(ValueError):
-                net['describe'](grant(6, expires=expires), 1, 30, 'tcp')
-        for value in (6, 'tcp'):
-            group = grant(value)
-            group[0]['set']['elem'] = group[0]['set']['elem'][0]
-            self.assertEqual(net['describe'](group, 1, 30, 'tcp')['protocol'], 'tcp')
-
-    def test_recheck_ignores_only_the_countdown(self):
-        fixed = [{'table': dict(name=net['TABLE'], family='inet', handle=5)},
-                 {'chain': dict(name='own' + TOKEN)}]
-        state = dict(token=TOKEN, handle=5, digest=net['fingerprint'](fixed),
-                     grants={TAG: net['describe'](grant(6), 1, 30, 'tcp')})
-        net['inspect'](state, fixed + grant(6, expires=2))
-        for changed in (grant(17), grant(6, 17), grant(6, expires=0)):
-            with self.assertRaises(ValueError):
-                net['inspect'](state, fixed + changed)
-
-
-class PreviewTests(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.config = Path(directory.name) / 'host.json'
-        self.config.write_bytes(net['pack'](CONFIG))
-
-    def preview(self, *args):
-        return subprocess.run([PROGRAM, '--preview', self.config, *args],
-                              text=True, capture_output=True, timeout=5)
-
-    def test_baseline_only(self):
-        result = self.preview()
+class CommandLine(unittest.TestCase):
+    def test_real_preview_and_command_resolution(self):
+        user = ['--user', 'alice'] if os.getuid() == 0 else []
+        result = subprocess.run([CLIENT, '--preview', *user, *ENDPOINT, '--', 'echo', '--lock'],
+                                capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, net['baseline'](CONFIG))
-
-    def test_only_ipv4_can_reach_grants_or_replies(self):
-        result = self.preview('-l', '10.0.0.20', '--port', '443')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for chain, hook in (('incoming', 'input'), ('outgoing', 'output')):
-            self.assertIn(f'hook {hook} priority 250; policy drop;', result.stdout)
-            prefix = f"add rule inet {net['TABLE']} {chain} "
-            rules = [line for line in result.stdout.splitlines() if line.startswith(prefix)]
-            self.assertEqual(len(rules), 1)
-            self.assertTrue(rules[0].startswith(prefix + 'meta nfproto ipv4 '))
-
-    def test_duplicate_policy_fields_are_rejected(self):
-        self.config.write_bytes(b'{"interface":"eth1",' + net['pack'](CONFIG)[1:])
-        result = self.preview()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('duplicate JSON field', result.stderr)
-        self.assertEqual(result.stdout, '')
-        with self.assertRaises(ValueError):
-            net['parse_json'](br'{"grants":{"tag":1,"t\u0061g":2}}')
-
-    def test_lan_preview(self):
-        result = self.preview('-l', '10.0.0.20', '--only', '--port', '22',
-                              '--protocol', 'tcp', '--ttl', '20')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('tcp timeout 20s', result.stdout)
-        self.assertIn('ip daddr 10.0.0.20 th dport 22 accept', result.stdout)
-        self.assertNotIn('udp timeout', result.stdout)
-        self.assertNotIn('jump wan4', result.stdout)
-
-    def test_preview_rejects_ambiguous_requests_before_output(self):
-        for args in [('--only',), ('--port', '22'), ('--ttl', '9'), ('--root',),
-                     ('-l', '::1'), ('-l', '::ffff:10.0.0.20'), ('-l', '2001:db8::1'),
-                     ('-l', '10.0.0.255'), ('-l', '10.1.0.20'), ('--display', 'wayland-0'),
-                     ('--protocol', 'udp', '--protocol', 'tcp'), ('echo', 'hello')]:
-            with self.subTest(args):
-                result = self.preview(*args)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(result.stdout, '')
-
-    def test_preview_cannot_launch_a_subprocess(self):
-        argv = ['allow-network', '--preview', str(self.config), '--ttl', '600']
-        with mock.patch.object(sys, 'argv', argv), mock.patch('builtins.print') as output, \
-                mock.patch.object(subprocess, 'Popen', side_effect=AssertionError):
-            self.assertEqual(net['main'](), 0)
-            self.assertIn('jump wan4', output.call_args.args[0])
-
-
-class ServiceGroupTests(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.base = Path(directory.name)
-        self.cg = self.base / (TAG + '.service')
-        self.cg.mkdir()
-        self.events = self.cg / 'cgroup.events'
-        self.events.write_text('populated 1\nfrozen 0\n')
-        self.process = mock.Mock()
-        self.process.poll.return_value = None
-
-    def test_wait_for_population(self):
-        self.events.write_text('populated 0\n')
-        with mock.patch('time.sleep', side_effect=lambda _: self.events.write_text('populated 1\n')):
-            with net['service_group'](self.cg, self.process) as fd:
-                self.assertTrue(net['populated'](self.cg, fd))
-        self.assertEqual(self.process.poll.call_count, 2)
-
-    def test_reject_unknown_population(self):
-        for data in ('', 'populated 1\npopulated 0\n', 'populated 2\n'):
-            self.events.write_text(data)
-            with self.subTest(data), self.assertRaises(ValueError):
-                with net['service_group'](self.cg, self.process):
-                    self.fail('invalid cgroup accepted')
-
-    def simulate_job(self, install):
-        from contextlib import nullcontext
-        from types import SimpleNamespace
-
-        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name='alice', pw_dir='/home/alice')
-        gate = self.base / TAG
-        self.process.wait.side_effect = lambda **kw: 0 if gate.exists() else 1
-        with mock.patch.dict(net, RUN=self.base, SLICE=self.base, locked=nullcontext,
-                             live=lambda *args: {'trial': False}, executable_hash=lambda _: 'hash',
-                             install=install, revoke=self.revoke, call=mock.Mock()), \
-                mock.patch('subprocess.Popen', return_value=self.process), \
-                mock.patch('secrets.token_hex', return_value=TAG[2:]):
-            return net['launch'](CONFIG, account, [net['BOX'], 'true'], '10.0.0.20',
-                                 True, 22, 30, False, 'wayland-0', TOKEN, 'hash', 'tcp')
-
-    def test_gate_opens_only_after_install(self):
-        self.revoke = mock.Mock()
-
-        def install(cfg, token, tag, ticket, seconds, protocol):
-            self.assertFalse((self.base / tag).exists())
-            self.assertEqual(protocol, 'tcp')
-            self.assertIn('tcp timeout 30s', ticket)
-            self.assertNotIn('udp timeout', ticket)
-
-        self.assertEqual(self.simulate_job(install), 0)
-        self.revoke.assert_called_once_with(TAG, TOKEN)
-        self.assertFalse((self.base / TAG).exists())
-
-    def test_replaced_or_empty_group_never_gets_gate(self):
-        self.revoke = mock.Mock()
-
-        def replace(*args):
-            self.cg.rename(self.base / 'old')
-            self.cg.mkdir()
-            self.events.write_text('populated 1\n')
-
-        def empty(*args):
-            self.events.write_text('populated 0\n')
-
-        for change in (replace, empty):
-            with self.subTest(change), mock.patch.object(Path, 'touch') as touch:
-                with self.assertRaises(ValueError):
-                    self.simulate_job(change)
-                touch.assert_not_called()
-                self.revoke.assert_called_once_with(TAG, TOKEN)
-                self.revoke.reset_mock()
-                self.assertFalse((self.base / (TAG + '.resolv')).exists())
-
-
-class RecoveryTests(unittest.TestCase):
-    """Exercise the real state file and replace only host-specific checks and nft."""
-
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.base = Path(directory.name)
-        self.fixed = [{'table': dict(name=net['TABLE'], family='inet', handle=5)},
-                      {'chain': dict(name='own' + TOKEN)}]
-        self.state = dict(version=3, token=TOKEN, handle=5, config=CONFIG, trial=False,
-                          digest=net['fingerprint'](self.fixed), grants={})
-        self.rules = []
-        self.nft = mock.Mock(side_effect=self.transaction)
-        patch = mock.patch.dict(net, RUN=self.base, SLICE=self.base, rootfile=mock.Mock(),
-                                table=lambda: self.fixed + self.rules, nft=self.nft)
-        patch.start()
-        self.addCleanup(patch.stop)
-        net['save'](self.state)
-
-    def transaction(self, script):
-        if script.startswith('add set'):
-            self.assertEqual(net['load']()['pending'], TAG)
-            self.rules = grant(6)
-        else:
-            self.assertEqual(script, 'delete rule inet owner_egress tickets handle 23\n'
-                             f'delete set inet owner_egress {TAG}\n')
-            self.rules = []
-
-    def install(self):
-        ticket = net['permit'](TAG, '10.0.0.20', True, 22, 30, 'tcp')
-        net['install'](CONFIG, TOKEN, TAG, ticket, 30, 'tcp')
-
-    def test_normal_transaction(self):
-        self.install()
-        self.assertNotIn('pending', net['load']())
-        self.assertIn(TAG, net['live'](CONFIG)['grants'])
-        net['revoke'](TAG, TOKEN)
-        self.assertEqual(net['load'](), self.state)
-
-    def test_timeout_after_kernel_commit(self):
-        def timeout(script):
-            self.transaction(script)
-            if script.startswith('add set'):
-                raise subprocess.TimeoutExpired('nft', 15)
-
-        self.nft.side_effect = timeout
-        with self.assertRaises(subprocess.TimeoutExpired):
-            self.install()
-        self.assertEqual(net['load'](), self.state)
-        self.assertFalse(self.rules)
-
-    def test_failed_registration_uses_last_saved_state(self):
-        save = net['save']
-
-        def fail_registration(state):
-            if state['grants']:
-                raise OSError('simulated write failure')
-            save(state)
-
-        with mock.patch.dict(net, save=fail_registration), self.assertRaises(OSError):
-            self.install()
-        self.assertEqual(net['load'](), self.state)
-        self.assertFalse(self.rules)
-
-    def test_interrupted_install_blocks_new_work_until_reaped(self):
-        net['save'](dict(self.state, pending=TAG))
-        self.rules = grant(6, expires=0)
-        group = self.base / (TAG + '.service')
-        group.mkdir()
-        with self.assertRaises(ValueError):
-            net['live'](CONFIG)
-        with self.assertRaises(ValueError):
-            net['reap']()
-        self.nft.assert_not_called()
-        group.rmdir()
-        net['reap']()
-        self.assertEqual(net['load'](), self.state)
-        self.assertFalse(self.rules)
-
-    def test_interrupted_delete_is_idempotent(self):
-        self.install()
-        self.rules = []
-        self.nft.reset_mock()
-        net['reap']()
-        net['reap']()
-        self.nft.assert_not_called()
-        self.assertEqual(net['load'](), self.state)
-
-    def test_unregistered_grant_is_never_removed(self):
-        self.rules = grant(6)
-        with self.assertRaises(ValueError):
-            net['reap']()
-        self.nft.assert_not_called()
-
-    def test_replaced_table_is_never_modified(self):
-        net['save'](dict(self.state, pending=TAG))
-        self.rules = grant(6)
-        self.fixed[0]['table']['handle'] += 1
-        with self.assertRaises(ValueError):
-            net['reap']()
-        self.nft.assert_not_called()
-        self.assertIn('pending', net['load']())
+        self.assertEqual(json.loads(result.stdout)['argv'], ['/usr/bin/echo', '--lock'])

@@ -30,7 +30,7 @@ EXAMPLES = """IPv4 only. Host network policy remains in effect.
   sandbox --check
   sandbox --file ./notes.txt wc -l /in/notes.txt
   sandbox --exec-file ./my-tool --version
-  sandbox allow-network -l 10.0.0.20 --only ssh -T user@10.0.0.20 id
+  sandbox allow-network --ip 10.0.0.20 --port 22 -- ssh -T user@10.0.0.20 id
   sandbox --gui chromium --ozone-platform=wayland
 Requires non-setuid bwrap and libseccomp. No GUI by default, no host stdin,
 no private network namespace. Raw output if redirected. --gui intentionally
