@@ -17,9 +17,10 @@ install:
 test:
 	$(CC) -std=gnu11 -Wall -Werror -fsyntax-only tests/check_uapi.c
 	/usr/bin/python3 -IBS -m unittest discover -s tests -p 'test_*.py' -v
+	/usr/bin/python3 -IBS ../tests/test_2.py -v
 
 lab:
-	/usr/bin/python3 -IBS tests/netns_lab.py
+	/usr/bin/python3 -IBS ../tests/test_2.py --ownership
 
 verify-units:
 	systemd-analyze verify --generators=no --man=no systemd/lock-guard.socket systemd/lock-guard.service systemd/lock-guard-boot.service

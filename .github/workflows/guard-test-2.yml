@@ -1,9 +1,10 @@
 name: Guard Test 2
 on:
   push:
-    branches: [test-2]
+    branches: ['experimental/guard']
     paths:
       - 'guard/**'
+      - 'tests/test_2.py'
       - '!guard/*.md'
       - '!guard/SHA256SUMS'
       - '.github/workflows/guard-test-2.yml'
@@ -42,13 +43,13 @@ jobs:
           systemd-analyze verify --root="$stage" --generators=no --man=no \
             lock-guard.socket lock-guard.service lock-guard-boot.service
       - name: Table ownership in an empty network namespace
-        run: sudo /usr/bin/python3 -IBS tests/netns_lab.py
+        run: sudo /usr/bin/python3 -IBS ../tests/test_2.py --ownership
       - name: TCP and UDP on an isolated pair of namespaces
         run: |
           unit="lg$(tr -d '-' < /proc/sys/kernel/random/uuid)"
           sudo systemd-run --unit="$unit.service" --slice=system.slice \
             --service-type=exec --wait --pipe --collect -p RuntimeMaxSec=100s \
-            /usr/bin/python3 -IBS "$PWD/tests/traffic_lab.py"
+            /usr/bin/python3 -IBS "$PWD/../tests/test_2.py" --traffic
 
   guest:
     runs-on: ubuntu-26.04
@@ -62,4 +63,4 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mmdebstrap debian-archive-keyring qemu-system-x86 e2fsprogs
-          bash tests/boot_lab.sh
+          /usr/bin/python3 -IBS ../tests/test_2.py --boot

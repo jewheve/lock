@@ -59,10 +59,10 @@ test -e /sys/fs/cgroup/cgroup.controllers
 make test
 ```
 
-Review the code before running the kernel test. Run it only on an isolated test machine.
+The [Test 2 entry point](../tests/test_2.py) runs offline checks by default. Run `/usr/bin/python3 -IBS ../tests/test_2.py -v` to run them separately. Review the code before running the kernel test. Run it only on an isolated test machine.
 
 ```sh
-sudo /usr/bin/python3 -IBS tests/netns_lab.py
+sudo /usr/bin/python3 -IBS ../tests/test_2.py --ownership
 ```
 
 Test 2 requires UID 0 with the full UID mapping and effective `CAP_NET_ADMIN`. The test creates a network namespace in its own process and checks that it is distinct from the host and empty before invoking `nft`. Only inside that namespace does it exercise a ruleset flush with a control table, ownership transfer, last close, timed element insertion and removal. It configures no interfaces and starts no services. Exit code 77 means the test could not complete. Stop on any nonzero exit. This test does not exercise PID 1 or send packets.
@@ -72,7 +72,7 @@ For the packet test, use a trusted local directory on the test machine. The test
 ```sh
 unit="lg$(tr -d '-' < /proc/sys/kernel/random/uuid)"
 sudo systemd-run --unit="$unit.service" --slice=system.slice --service-type=exec \
-  --wait --pipe --collect /usr/bin/python3 -IBS "$PWD/tests/traffic_lab.py"
+  --wait --pipe --collect /usr/bin/python3 -IBS "$PWD/../tests/test_2.py" --traffic
 ```
 
 The peer checks actual TCP and UDP delivery. Replies to both new and existing inbound connections must pass. UDP must fail before a grant, after revocation and on the wrong port. Outbound TCP data must stop when the grant expires. Test real SSH, client approval and worker exit separately. Stop if any check fails.

@@ -1,6 +1,6 @@
 # lock
 
-**Test 2** exercises the [standalone network guard](guard/README.md). On a disposable VM, a second UID 0 process with effective `CAP_NET_ADMIN` could change the control table. The owned table rejected the same six operations. [Results and limits](guard/VALIDATION.md) · [Test workflow](.github/workflows/guard-test-2.yml) · [Release gates](guard/ACCEPTANCE.md)
+**[Test 2](tests/test_2.py)** exercises the [standalone network guard](guard/README.md). On a disposable VM, a second UID 0 process with effective `CAP_NET_ADMIN` could change the control table. The owned table rejected the same six operations. [Results and limits](guard/VALIDATION.md) · [Test workflow](.github/workflows/guard-test-2.yml) · [Release gates](guard/ACCEPTANCE.md)
 
 Those results apply to direct table changes while the owner socket stays protected. The legacy lab below has a different security model. Keep the labs separate.
 
@@ -120,6 +120,7 @@ Run the suite as an ordinary user **before** activating the guard. The relay exp
 | [Sandbox](tests/test_sandbox.py) | Real CLI launches, filter selection, resource limits, snapshots, terminal output and timeouts. |
 | [Network guard](tests/test_network.py) | Real previews and temporary Ed25519 signatures. Simulated firewall and service interactions cover rule checks, cgroup replacement, launch ordering and interrupted transactions. |
 | [TCP relay experiment](tests/test_1.py) | A test-only filter blocks direct IP socket creation. A local relay exchanges bytes and closes on withdrawal or expiry. The control case uses the stock sandbox to reach loopback. |
+| [Test 2 · Guard ownership](tests/test_2.py) | Offline checks reject invalid controls and unexpected lab results. See the [lab guide](guard/README.md#1-test-before-installation) for the explicit ownership, traffic and boot modes. |
 
 [Live packet tests](ARCHITECTURE.md#acceptance-tests), service teardown and trial rollback need a separate lab. Hardware tokens, Wayland and AArch64 also need verification on suitable systems.
 

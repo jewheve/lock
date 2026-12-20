@@ -1,8 +1,17 @@
-"""Check Test 2's failure conditions offline. No kernel ownership claims here."""
+"""Test 2: verify the standalone guard's direct-administration controls.
+
+The default unittest suite is offline. Each live lab needs an explicit switch
+and a disposable machine. See guard/README.md for the lab requirements.
+"""
+import os
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
+GUARD = Path(__file__).resolve().parents[1] / 'guard'
+LABS = GUARD / 'tests'
+sys.path.insert(0, str(LABS))
 import netns_lab as lab
 
 
@@ -32,3 +41,16 @@ class OwnershipLab(unittest.TestCase):
                     patch.object(lab.p, 'nft', side_effect=replies):
                 with self.assertRaisesRegex(ValueError, error):
                     lab.check_direct_changes(2, 'lock_guard', Mock())
+
+
+if __name__ == '__main__':
+    # Keep unittest discovery and ordinary invocations free of live changes.
+    # exec preserves each lab's exit code, including 77 for missing prerequisites.
+    if sys.argv[1:] == ['--ownership']:
+        os.execv('/usr/bin/python3', ['python3', '-IBS', str(LABS / 'netns_lab.py')])
+    if sys.argv[1:] == ['--traffic']:
+        os.execv('/usr/bin/python3', ['python3', '-IBS', str(LABS / 'traffic_lab.py')])
+    if sys.argv[1:] == ['--boot']:
+        os.chdir(GUARD)
+        os.execv('/bin/bash', ['bash', 'tests/boot_lab.sh'])
+    unittest.main()

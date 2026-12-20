@@ -6,7 +6,7 @@
 
 ## Direct administration
 
-[Isolated lab log](https://github.com/jewheve/lock/actions/runs/50617308342/job/156186889848) · [Test source](tests/netns_lab.py) · [Forwarding policy](examples/forward.nft)
+[Isolated lab log](https://github.com/jewheve/lock/actions/runs/50617308342/job/156186889848) · [Test 2](../tests/test_2.py) · [Ownership lab](tests/netns_lab.py) · [Forwarding policy](examples/forward.nft)
 
 The GitHub-hosted Ubuntu 26.04 VM used Linux 7.0.0-1021-aws x86_64, nftables 1.1.6, systemd 259 and Python 3.14.4. The script created an empty network namespace with only loopback. Each command ran in a new nft process without the owner descriptor. The test checked the owner, table handle, static rules and remaining lease after each denial. A syntax error or an unchanged control fails the test.
 
@@ -67,6 +67,6 @@ The final trial passed 49 guard tests and the C header assertions both locally a
 
 1. Use a fresh disposable VM. Record the revision, verify `guard/SHA256SUMS` and follow the [lab prerequisites](README.md#1-test-before-installation). Review the [workflow](../.github/workflows/guard-test-2.yml) before running privileged tests.
 2. Run the two namespace tests in the documented order. Retain the logs with the revision. A skip (77), timeout, missing operation, successful protected write or unchanged control leaves the gate open.
-3. For the boot experiment use a separate disposable x86-64 builder with the dependencies in the workflow. From `guard/`, run `bash tests/boot_lab.sh` as a normal user with sudo available. This downloads Debian packages and builds a temporary disk and root filesystem. Discard the builder afterwards. Never run the guest script directly on a working system.
+3. For the boot experiment use a separate disposable x86-64 builder with the dependencies in the workflow. From `guard/`, run `/usr/bin/python3 -IBS ../tests/test_2.py --boot` as a normal user with sudo available. This downloads Debian packages and builds a temporary disk and root filesystem. Discard the builder afterwards. Never run the guest script directly on a working system.
 
 The observations were reviewed by Codex. Independent review, a trusted boot chain and proof of service and key isolation remain outstanding. This record makes no claim that a fully privileged administrator cannot control the service manager, keys, loader, cgroups, other network paths or the owner descriptor. Repeat the acceptance tests on each target with its actual SELinux or AppArmor policy. Keep external network enforcement in place when the guest is untrusted.
