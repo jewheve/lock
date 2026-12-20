@@ -1,0 +1,49 @@
+name: Guard Test 2
+on:
+  push:
+    branches: [test-2]
+    paths:
+      - 'guard/**'
+      - '.github/workflows/guard-test-2.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-labs:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: guard
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Record the disposable VM and verify the checkout
+        run: |
+          sha256sum -c SHA256SUMS
+          uname -srmo
+          systemd-analyze --version
+          /usr/bin/python3 --version
+          if ! test -x /usr/sbin/nft; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends nftables
+          fi
+          /usr/sbin/nft --version
+      - name: Offline tests and staged units
+        run: |
+          make test
+          stage=$(mktemp -d)
+          make DESTDIR="$stage" install
+          systemd-analyze verify --root="$stage" --generators=no --man=no \
+            lock-guard.socket lock-guard.service lock-guard-boot.service
+      - name: Table ownership in an empty network namespace
+        run: sudo /usr/bin/python3 -IBS tests/netns_lab.py
+      - name: TCP and UDP on an isolated pair of namespaces
+        run: |
+          unit="lg$(tr -d '-' < /proc/sys/kernel/random/uuid)"
+          sudo systemd-run --unit="$unit.service" --slice=system.slice \
+            --service-type=exec --wait --pipe --collect -p RuntimeMaxSec=100s \
+            /usr/bin/python3 -IBS "$PWD/tests/traffic_lab.py"
