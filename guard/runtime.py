@@ -110,7 +110,15 @@ def enroll(pub):
         return v
 
 
-def committed():
+def _signed_record(envelope):
+    host, owner = identity()
+    msg = p.check_record(p.verify(envelope, owner, p.POLICY, RUN))
+    need(msg['host'] == host and msg['grant_key'] != owner, 'wrong host or privilege separation')
+    return msg
+
+
+def _ledger_entry():
+    """Verify the last signed revision as history, without authorizing it for use."""
     host, _ = identity()
     head = p.parse(read(STORE / 'head.json'))
     p.fields(head, 'host revision digest compiled')
@@ -120,16 +128,22 @@ def committed():
         need(head['digest'] == p.ZERO, 'invalid initial revision')
         return None
     envelope = p.parse(read(CONFIG / 'next.json'))
-    msg = approved(envelope)
+    msg = _signed_record(envelope)
     need(head['revision'] == msg['revision'] and head['digest'] == p.sha(p.pack(msg)),
          'policy rollback or interrupted stage, restore the matching signed file offline')
     return envelope
 
 
+def committed():
+    envelope = _ledger_entry()
+    if envelope is not None:
+        p.require_engine(envelope['message'])
+    return envelope
+
+
 def approved(envelope):
-    host, owner = identity()
-    msg = p.check_policy(p.verify(envelope, owner, p.POLICY, RUN))
-    need(msg['host'] == host and msg['grant_key'] != owner, 'wrong host or privilege separation')
+    msg = _signed_record(envelope)
+    p.require_engine(msg)
     return msg
 
 
@@ -151,7 +165,8 @@ def stage(data, commit):
         dest = CONFIG / 'next.json'
         doc = p.parse(data)
         msg = approved(doc)
-        prior = committed()
+        # Only the predecessor may refer to an earlier engine build.
+        prior = _ledger_entry()
         previous = prior['message'] if prior else None
         p.successor(previous, msg, *identity())
         rows = plan(msg)

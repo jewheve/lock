@@ -116,19 +116,30 @@ def native(text):
     return text
 
 
-def check_policy(m):
+def check_record(m):
+    """Validate the signed fields independently of the installed engine."""
     fields(m, 'domain host revision previous action rules engine grant_key')
     need(m['domain'] == POLICY and token(m['host'], 32), 'wrong policy identity')
     need(type(m['revision']) is int and 1 <= m['revision'] < 2**63 and
          token(m['previous'], 64) and (m['revision'] == 1) == (m['previous'] == ZERO),
          'invalid policy revision')
-    need(m['engine'] == sha(ENGINE.read_bytes()), 'different engine.nft on signer and verifier')
+    need(token(m['engine'], 64), 'invalid engine digest')
     need(keyline(m['grant_key']) == m['grant_key'], 'invalid grant key')
     need(m['action'] in ('apply', 'disable'), 'invalid policy operation')
     if m['action'] == 'disable':
         need(m['revision'] > 1 and m['rules'] == '', 'invalid disable order')
     else:
         native(m['rules'])
+    return m
+
+
+def require_engine(m):
+    need(m['engine'] == sha(ENGINE.read_bytes()), 'different engine.nft on signer and verifier')
+
+
+def check_policy(m):
+    check_record(m)
+    require_engine(m)
     return m
 
 

@@ -256,34 +256,90 @@ class Keys(unittest.TestCase):
         self.assertEqual(p.verify(self.signed, self.pubs['admin'], p.POLICY, self.d), self.msg)
         p.successor(None, self.msg, HOST, self.pubs['admin'])
 
+    def setup_ledger(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.d)))
+        for name in ('CONFIG', 'STORE', 'RUN'):
+            part = folder / name
+            part.mkdir()
+            self.enterContext(patch.object(r, name, part))
+        # Use real signatures and files. Substitute root ownership and the namespace compiler.
+        self.enterContext(patch.object(r, 'safe'))
+        self.enterContext(patch.object(r, 'read', side_effect=lambda path: path.read_bytes()))
+        plan = self.enterContext(patch.object(r, 'plan', return_value=p.normalize(dump())))
+        r.write(r.CONFIG / 'identity.json', p.pack(dict(host=HOST, owner=self.pubs['admin'])))
+        head = dict(host=HOST, revision=0, digest=p.ZERO, compiled=p.ZERO)
+        r.write(r.STORE / 'head.json', p.pack(head))
+        return plan
+
     def test_stage_ledger(self):
-        with tempfile.TemporaryDirectory(dir=self.d) as folder, ExitStack() as stack:
-            base = Path(folder)
-            for name in ('CONFIG','STORE','RUN'):
-                part = base/name
-                part.mkdir()
-                stack.enter_context(patch.object(r, name, part))
-            # Only file ownership and the live namespace compiler are substituted.
-            stack.enter_context(patch.object(r, 'safe'))
-            stack.enter_context(patch.object(r, 'read', side_effect=lambda path: path.read_bytes()))
-            stack.enter_context(patch.object(r, 'plan', return_value=p.normalize(dump())))
-            r.write(r.CONFIG/'identity.json',p.pack(dict(host=HOST,owner=self.pubs['admin'])))
-            head = r.STORE/'head.json'
-            r.write(head,p.pack(dict(host=HOST,revision=0,digest=p.ZERO,compiled=p.ZERO)))
-            body = p.pack(self.signed)
-            self.assertFalse(r.stage(body,False)['staged'])
-            self.assertIsNone(r.committed())
+        self.setup_ledger()
+        body = p.pack(self.signed)
+        self.assertFalse(r.stage(body, False)['staged'])
+        self.assertIsNone(r.committed())
+        r.stage(body, True)
+        self.assertEqual(r.committed(), self.signed)
+        with self.assertRaises(ValueError):
             r.stage(body, True)
-            self.assertEqual(r.committed(),self.signed)
-            with self.assertRaises(ValueError):
-                r.stage(body,True)
-            nxt = dict(self.msg, revision=2,previous=p.sha(p.pack(self.msg)))
-            second = p.sign(nxt,self.d/'admin',p.POLICY)
-            r.stage(p.pack(second),True)
-            self.assertEqual(r.committed(), second)
-            r.write(r.CONFIG/'next.json',body)
-            with self.assertRaisesRegex(ValueError, 'rollback'):
-                r.committed()
+        nxt = dict(self.msg, revision=2, previous=p.sha(p.pack(self.msg)))
+        second = p.sign(nxt, self.d / 'admin', p.POLICY)
+        r.stage(p.pack(second), True)
+        self.assertEqual(r.committed(), second)
+        r.write(r.CONFIG / 'next.json', body)
+        with self.assertRaisesRegex(ValueError, 'rollback'):
+            r.committed()
+
+    def change_engine(self):
+        engine = r.CONFIG / 'engine.nft'
+        engine.write_bytes(p.ENGINE.read_bytes() + b'# updated engine\n')
+        self.enterContext(patch.object(p, 'ENGINE', engine))
+        return dict(self.msg, revision=2, previous=p.sha(p.pack(self.msg)),
+                    engine=p.sha(engine.read_bytes()))
+
+    def test_signed_engine_upgrade(self):
+        self.setup_ledger()
+        r.stage(p.pack(self.signed), True)
+        candidate = self.change_engine()
+        second = p.sign(candidate, self.d / 'admin', p.POLICY)
+        body = p.pack(second)
+        self.assertFalse(r.stage(body, False)['staged'])
+        self.assertEqual(p.parse((r.CONFIG / 'next.json').read_bytes()), self.signed)
+        self.assertEqual(p.parse((r.STORE / 'head.json').read_bytes())['revision'], 1)
+
+        # The old record proves history only. Neither boot nor live status may use it.
+        with self.assertRaisesRegex(ValueError, 'different engine'):
+            r.activate(Mock())
+        state = dict(boot='e' * 32, envelope=self.signed, digest=p.sha(p.pack(self.msg)),
+                     handle=5, port=44, cookie='socket-a', rules=p.ZERO)
+        r.write(r.RUN / 'state.json', p.pack(state))
+        with patch.object(r, 'boot_id', return_value=state['boot']):
+            with self.assertRaisesRegex(ValueError, 'different engine'):
+                r.check_live(Mock())
+        self.assertTrue(r.stage(body, True)['staged'])
+        self.assertEqual(r.committed(), second)
+        with self.assertRaisesRegex(ValueError, 'nonconsecutive'):
+            r.stage(body, True)
+
+    def test_engine_upgrade_requires_verified_history(self):
+        plan = self.setup_ledger()
+        r.stage(p.pack(self.signed), True)
+        plan.reset_mock()
+        candidate = self.change_engine()
+        for change, error in [({'engine': self.msg['engine']}, 'different engine'),
+                              ({'previous': 'a' * 64}, 'nonconsecutive'),
+                              ({'revision': 3}, 'nonconsecutive')]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
+                doc = p.sign(dict(candidate, **change), self.d / 'admin', p.POLICY)
+                r.stage(p.pack(doc), True)
+
+        body = p.pack(p.sign(candidate, self.d / 'admin', p.POLICY))
+        other = p.sign(dict(self.msg, rules=RULES + ' '), self.d / 'admin', p.POLICY)
+        for prior, error in [(dict(other, message=self.msg), 'signature rejected'),
+                             (other, 'rollback')]:
+            r.write(r.CONFIG / 'next.json', p.pack(prior))
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                r.stage(body, True)
+        plan.assert_not_called()
+        self.assertEqual(p.parse((r.STORE / 'head.json').read_bytes())['revision'], 1)
 
     def test_interrupted_write(self):
         dest = self.d / 'atomic-write'

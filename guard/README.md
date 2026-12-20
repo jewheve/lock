@@ -214,6 +214,16 @@ To disable the guard, use `--disable` in place of `--rules guard.nft` in the nex
 
 The socket offers no password-based unlock or general live rule editor. To restore older rules, sign their contents again at a higher revision. Changing a key's passphrase cannot revoke existing copies of that key. If the administration key is lost or needs replacement, regain control of the host, review the history and enroll again in a trusted offline environment.
 
+### Upgrading the fixed engine
+
+Any change to `engine.nft`, including a comment, changes its digest. Plan the upgrade on a disconnected test VM with console access. Keep a backup of the old build, signed policy and revision record together.
+
+1. On the trusted signer, review the new engine and sign the next revision with that build. Use the previous policy digest from your independent record.
+2. Install the matching build on the isolated VM. Keep its enrollment and revision record intact. Run `check` and `stage` on the new signed package before rebooting.
+3. Verify the new revision with `identity`, then repeat the boot and ownership checks in section 5 before reconnecting.
+
+During this transition, `check` and `stage` verify the previous signature and revision against the local record. Only that previous revision may reference the old engine. Boot, `identity` and live checks still reject a policy whose engine differs from the installed file. Staging alone never switches the running policy.
+
 ## 8. Troubleshooting, recovery and removal
 
 ```sh
