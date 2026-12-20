@@ -3,10 +3,13 @@
 No root, systemd, network or firewall changes. Kernel observations are simulated.
 See tests/GOAL2.md for the separate packet and ownership experiments.
 """
+import fcntl
+import os
 from pathlib import Path
 import subprocess as sp
 import sys
 import tempfile
+import termios
 import time
 import unittest
 from unittest.mock import Mock, call, patch
@@ -84,6 +87,53 @@ class Goal2(unittest.TestCase):
         self.net.revoke.assert_not_called()
         self.net.adopt.assert_not_called()
         self.assertEqual(list(r.RUN.glob('spent-*')), [])
+
+    def signer(self, args, answers):
+        # The real CLI reads /dev/tty. Keep the scripted terminal private and
+        # capture only the command's ordinary stdout and stderr. No host keys.
+        def attach_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        master, slave = os.openpty()
+        try:
+            packet = ('\n'.join(answers) + '\n').encode('ascii')
+            self.assertEqual(os.write(master, packet), len(packet))
+            return sp.run([str(GUARD/'lock-guard'), *args], stdin=slave, capture_output=True,
+                          preexec_fn=attach_terminal, env=p.ENV, timeout=15)
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    @unittest.skipIf(os.geteuid() == 0, 'the signer requires an ordinary account')
+    def test_cli_policy_and_job_round_trip(self):
+        dest = r.RUN/'signed.json'
+        result = self.signer(['sign', '--host', 'a'*32, '--revision', '1',
+                              '--rules', GUARD/'guard.nft', '--key', self.admin,
+                              '--grants', self.jobs.with_suffix('.pub'), '--out', dest], ['SIGN'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy = p.verify(p.parse(dest.read_bytes()), self.public, p.POLICY, r.RUN)
+        self.assertEqual(p.sha(p.pack(policy)), self.digest)
+        job = self.challenge()
+        result = self.signer(['approve', '--host', job['host'], '--policy', self.digest,
+                              '--key', self.jobs], [p.b64(p.pack(job)), 'GRANT'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        approval = dict(message=job, signature=result.stdout.splitlines()[-1].decode('ascii'))
+        self.assertEqual(self.request(approval)['status'], 'granted')
+        self.net.grant.assert_called_once_with('udp', nf.lease_key(5001, '192.0.2.2', 18081), 20000)
+
+    @unittest.skipIf(os.geteuid() == 0, 'the signer requires an ordinary account')
+    def test_cli_signer_refuses_root_stale_or_unrelated_request(self):
+        for changes, reason in [({'uid': 0}, b'invalid uid'),
+                                ({'policy': '0'*64}, b'policy mismatch'),
+                                ({'issued': int(time.time()) - 180}, b'expired or future')]:
+            with self.subTest(reason=reason):
+                job = self.challenge(**changes)
+                result = self.signer(['approve', '--host', job['host'], '--policy', self.digest,
+                                      '--key', self.jobs], [p.b64(p.pack(job)), 'GRANT'])
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(result.stdout, b'')
 
     def test_signed_root_job_is_refused_even_with_the_right_key(self):
         for field in ('uid', 'gid'):
