@@ -1,0 +1,591 @@
+"""Offline tests. Real Ed25519 signatures. No firewall or service calls."""
+from contextlib import ExitStack, redirect_stdout
+import configparser
+import errno
+import io
+import os
+from pathlib import Path
+import runpy
+import socket
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+BASE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BASE))
+import nf
+import policy as p
+import runtime as r
+
+cli = runpy.run_path(str(BASE / 'lock-guard'))['cli']
+RULES = (BASE / 'guard.nft').read_text()
+HOST = 'b' * 32
+TAG = 'lg' + 'c' * 32
+
+
+def dump():
+    def obj(kind, **fields):
+        return {kind: dict(family='inet', table=nf.NAME, handle=7, **fields)}
+    rows = [{'metainfo': {'json_schema_version': 1}},
+            {'table': dict(family='inet', name=nf.NAME, handle=1)},
+            obj('chain', name='guard_output', hook='output', type='filter', prio=250, policy='drop'),
+            obj('chain', name='outbound'),
+            obj('rule', chain='guard_output', expr=[{'jump': {'target': 'outbound'}}])]
+    for proto in ('tcp4', 'udp4'):
+        rows.append(obj('set', name=proto, flags=['timeout'],
+                        type=['cgroupsv2', 'ipv4_addr', 'inet_service']))
+    return {'nftables': rows}
+
+
+def job():
+    return dict(domain=p.JOB, host=HOST, boot='e'*32, policy='a'*64, tag=TAG,
+                cgroup=1025, uid=1001, gid=1001, argv=['/usr/bin/true'], executable='d'*64,
+                ip='192.0.2.1', port=443, proto='tcp', seconds=60, issued=int(time.time()))
+
+
+class LaunchGate(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory(dir=BASE))
+        self.enterContext(patch.object(r, 'READY', Path(folder)))
+        self.job = job()
+        self.payload = p.b64(p.pack(self.job))
+        for name in ('getuid', 'geteuid', 'getgid', 'getegid'):
+            self.enterContext(patch.object(os, name, return_value=1001))
+        user = Mock(pw_dir='/home/alice', pw_name='alice')
+        self.enterContext(patch.object(r.pwd, 'getpwuid', return_value=user))
+        self.cg = self.enterContext(patch.object(Path, 'read_text',
+            return_value='0::/system.slice/' + TAG + '.service\n'))
+        self.digest = self.enterContext(patch.object(r, 'executable_hash',
+            return_value=self.job['executable']))
+        self.chdir = self.enterContext(patch.object(os, 'chdir'))
+        self.execute = self.enterContext(patch.object(os, 'execve'))
+        (r.READY / TAG).touch()
+
+    def test_approved_exec_uses_only_job_environment(self):
+        with patch.dict(os.environ, LOCK_TEST_SECRET='caller-only'):
+            r.wait_for_gate(self.payload)
+        self.digest.assert_called_once_with(Path('/usr/bin/true'))
+        self.chdir.assert_called_once_with('/home/alice')
+        self.execute.assert_called_once_with('/usr/bin/true', self.job['argv'],
+            dict(p.ENV, HOME='/home/alice', USER='alice', LOGNAME='alice'))
+        self.assertEqual(p.ENV['HOME'], '/')
+
+    def test_wrong_group_or_changed_binary_never_executes(self):
+        self.cg.return_value = '0::/system.slice/other.service\n'
+        with self.assertRaisesRegex(ValueError, 'wrong job cgroup'):
+            r.wait_for_gate(self.payload)
+        self.digest.assert_not_called()
+        self.cg.return_value = '0::/system.slice/' + TAG + '.service\n'
+        self.digest.return_value = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'binary changed'):
+            r.wait_for_gate(self.payload)
+        self.execute.assert_not_called()
+
+
+class Scope(unittest.TestCase):
+    def test_unit_contract(self):
+        def unit(name):
+            cfg = configparser.ConfigParser(interpolation=None)
+            self.assertTrue(cfg.read(BASE / 'systemd' / name))
+            return cfg
+        sock = unit('lock-guard.socket')
+        writer = unit('lock-guard.service')
+        boot = unit('lock-guard-boot.service')
+        self.assertEqual(sock['Socket']['ListenNetlink'], 'netfilter 0')
+        self.assertEqual(sock['Socket']['FileDescriptorName'], 'lock-owner')
+        self.assertEqual(sock['Socket']['Service'], 'lock-guard.service')
+        self.assertEqual(writer['Service']['Type'], 'oneshot')
+        # Two quick admissions and releases plus a status probe must fit.
+        self.assertGreaterEqual(writer['Unit'].getint('StartLimitBurst'), 7)
+        self.assertEqual(writer['Service']['RemainAfterExit'], 'no')
+        self.assertEqual(writer['Service']['ExecStart'], '/usr/local/sbin/lock-guard _worker')
+        self.assertEqual(boot['Service']['ExecStart'], '/usr/local/sbin/lock-guard _start')
+        self.assertNotIn('Install', writer)
+        self.assertNotIn('Install', sock)
+
+    def test_stage_install(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as d:
+            sp.run(['/usr/bin/make', '-C', BASE, 'DESTDIR='+d, 'install'],
+                   stdout=sp.PIPE, stderr=sp.PIPE, check=True, env=dict(p.ENV, TMPDIR=d))
+            dest = Path(d)
+            installed = dest / 'usr/local/lib/lock-guard/lock-guard'
+            self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((dest/'etc/lock-guard').stat().st_mode & 0o777, 0o700)
+            self.assertFalse(list((dest/'etc/systemd/system').glob('*.wants')))
+            self.assertFalse(list((dest/'etc/lock-guard').iterdir()))
+            self.assertIn(b'enroll', sp.check_output([str(installed), '--help'], env=p.ENV))
+
+    def test_untrusted_admin_action_not_dispatched(self):
+        with patch.object(r, 'check_live', return_value={}), patch.object(r,'activate') as activate:
+            with self.assertRaises(ValueError):
+                r.dispatch(Mock(), {'op':'unlock'})
+            activate.assert_not_called()
+
+    def test_worker_refuses_foreign_parent(self):
+        with patch.object(r.os, 'getppid', return_value=33), patch.object(socket,'socket') as sock:
+            with self.assertRaisesRegex(ValueError,'systemd'):
+                r.worker()
+            sock.assert_not_called()
+
+    def test_native_files(self):
+        for path in (BASE/'guard.nft', BASE/'examples/forward.nft'):
+            text = p.installation(path.read_text()).decode()
+            self.assertIn('create table inet lock_guard {', text)
+            self.assertEqual(text.count('flags owner,persist;'), 1)
+            self.assertNotIn('hook input', text)
+            self.assertIn('hook output priority 250; policy drop;', text)
+            self.assertIn('ct direction reply ct state established accept', text)
+            self.assertEqual(text.count('socket cgroupv2 level 2'), 2)
+            self.assertEqual('hook forward' in text, path.parent.name == 'examples')
+            self.assertNotIn('flush ruleset', text)
+
+    def test_native_boundary(self):
+        for text in ('flush ruleset', 'table inet lock_guard { } table inet wrong { }',
+                     RULES + 'delete table inet unrelated', RULES + 'include "x"',
+                     RULES.replace('outbound', 'outbound \\'), RULES + '"', RULES + '\0',
+                     'table inet lock_guard { chain outbound {', 'table inet bad {}',
+                     'table inet lock_guard { include "x" }', 'table inet lock_guard { } # {\n }'):
+            with self.subTest(text=text[-60:]), self.assertRaises(ValueError):
+                p.installation(text)
+
+    def test_duplicate_json(self):
+        with self.assertRaises(ValueError):
+            p.parse(b'{"policy":{"port":80,"port":443}}')
+
+    def test_refuse_non_owner_hooks(self):
+        for hook in ('input', 'prerouting', 'postrouting', 'ingress', 'output'):
+            doc = dump()
+            doc['nftables'].append({'chain': dict(family='inet', table=nf.NAME,
+                name='forward', type='filter', hook=hook, policy='accept', prio=20)})
+            with self.assertRaises(ValueError):
+                p.normalize(doc)
+
+    def test_forward_owner_preserved(self):
+        doc = dump()
+        fwd = {'chain': dict(family='inet', table=nf.NAME, name='forward',
+                            type='filter', hook='forward', policy='accept', prio=-3)}
+        doc['nftables'].append(fwd)
+        self.assertIn(fwd, p.normalize(doc))
+
+    def test_bad_dump(self):
+        for idx, changes in [(1, {'name':'other'}), (2, {'policy':'accept'}), (2, {'prio':1}),
+                             (3, {'table':'other'}), (4, {'family':'ip'}),
+                             (5, {'flags':[]}), (6, {'elem':[3]}), (6, {'type':'inet_service'})]:
+            doc = dump()
+            next(iter(doc['nftables'][idx].values())).update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                p.normalize(doc)
+
+    def test_no_grant_reference_in_forward(self):
+        doc = dump()
+        doc['nftables'][4]['rule'].update(chain='forward', expr=[{'set':'@tcp4'}])
+        with self.assertRaises(ValueError):
+            p.normalize(doc)
+
+    def test_static_fingerprint(self):
+        doc = dump()
+        before = p.normalize(doc)
+        doc['nftables'][1]['table'].update(flags=['owner', 'persist'], handle=33)
+        doc['nftables'][5]['set']['elem'] = ['dynamic']
+        self.assertEqual(before, p.normalize(doc, True))
+        doc['nftables'][4]['rule']['expr'] = [{'accept':None}]
+        self.assertNotEqual(before, p.normalize(doc, True))
+
+    def test_job_bounds(self):
+        for field, value in [('uid', 0), ('gid', 0), ('seconds', True), ('seconds', 9), ('port', 0),
+                             ('seconds', 7201), ('ip','127.0.0.1'), ('ip','::1'), ('ip','224.0.0.1'),
+                             ('port', 65536), ('proto','icmp'), ('argv', ['relative']), ('tag','../a'),
+                             ('cgroup',0), ('issued',int(time.time())+90)]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                p.check_job(dict(job(), **{field:value}))
+
+    def test_expiry(self):
+        msg = job()
+        p.check_job(msg, msg['issued'] + 149)
+        with self.assertRaises(ValueError):
+            p.check_job(msg, msg['issued'] + 150)
+
+    def test_namespace_gate(self):
+        with patch.object(p.os, 'stat', return_value=Mock(st_ino=1)), patch.object(p, 'nft') as nft:
+            with self.assertRaisesRegex(ValueError, 'host network'):
+                p.compile_native(RULES, 1)
+            nft.assert_not_called()
+
+    def test_no_worker_auto_start(self):
+        with patch.object(r, 'RUN', BASE), patch.object(r, 'locked', return_value=ExitStack()), \
+                patch.object(sp, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'no verified guard'):
+                r.submit('grant')
+            run.assert_not_called()
+
+    def test_inactive_socket_never_starts_a_worker(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as d, patch.object(r, 'RUN', Path(d)), \
+                patch.object(sp, 'run', return_value=Mock(returncode=3)) as run:
+            (r.RUN / 'state.json').touch()
+            for op in ('status', 'grant', 'release'):
+                with self.subTest(op=op), self.assertRaisesRegex(ValueError, 'owner socket inactive'):
+                    r.submit(op)
+                run.assert_called_once_with([r.CTL, 'is-active', '--quiet', 'lock-guard.socket'],
+                                            timeout=5, env=p.ENV)
+                self.assertFalse((r.RUN / 'request').exists())
+                run.reset_mock()
+
+
+class Keys(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(dir=BASE)
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.d = Path(cls.temp.name)
+        cls.pubs = {}
+        for label in ['admin', 'grant']:
+            path = cls.d / label
+            sp.run([p.SSH, '-q', '-t', 'ed25519', '-N', '', '-f', str(path)],
+                   check=True, env=p.ENV)
+            cls.pubs[label] = p.keyline(path.with_suffix('.pub').read_text())
+        cls.msg = dict(domain=p.POLICY, host=HOST, action='apply', previous=p.ZERO,
+                       revision=1, grant_key=cls.pubs['grant'], rules=RULES,
+                       engine=p.sha(p.ENGINE.read_bytes()))
+        cls.signed = p.sign(cls.msg, cls.d/'admin', p.POLICY)
+
+    def test_real_approval(self):
+        self.assertEqual(p.verify(self.signed, self.pubs['admin'], p.POLICY, self.d), self.msg)
+        p.successor(None, self.msg, HOST, self.pubs['admin'])
+
+    def setup_ledger(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.d)))
+        for name in ('CONFIG', 'STORE', 'RUN'):
+            part = folder / name
+            part.mkdir()
+            self.enterContext(patch.object(r, name, part))
+        # Use real signatures and files. Substitute root ownership and the namespace compiler.
+        self.enterContext(patch.object(r, 'safe'))
+        self.enterContext(patch.object(r, 'read', side_effect=lambda path: path.read_bytes()))
+        plan = self.enterContext(patch.object(r, 'plan', return_value=p.normalize(dump())))
+        r.write(r.CONFIG / 'identity.json', p.pack(dict(host=HOST, owner=self.pubs['admin'])))
+        head = dict(host=HOST, revision=0, digest=p.ZERO, compiled=p.ZERO)
+        r.write(r.STORE / 'head.json', p.pack(head))
+        return plan
+
+    def test_stage_ledger(self):
+        self.setup_ledger()
+        body = p.pack(self.signed)
+        self.assertFalse(r.stage(body, False)['staged'])
+        self.assertIsNone(r.committed())
+        r.stage(body, True)
+        self.assertEqual(r.committed(), self.signed)
+        with self.assertRaises(ValueError):
+            r.stage(body, True)
+        nxt = dict(self.msg, revision=2, previous=p.sha(p.pack(self.msg)))
+        second = p.sign(nxt, self.d / 'admin', p.POLICY)
+        r.stage(p.pack(second), True)
+        self.assertEqual(r.committed(), second)
+        r.write(r.CONFIG / 'next.json', body)
+        with self.assertRaisesRegex(ValueError, 'rollback'):
+            r.committed()
+
+    def change_engine(self):
+        engine = r.CONFIG / 'engine.nft'
+        engine.write_bytes(p.ENGINE.read_bytes() + b'# updated engine\n')
+        self.enterContext(patch.object(p, 'ENGINE', engine))
+        return dict(self.msg, revision=2, previous=p.sha(p.pack(self.msg)),
+                    engine=p.sha(engine.read_bytes()))
+
+    def test_signed_engine_upgrade(self):
+        self.setup_ledger()
+        r.stage(p.pack(self.signed), True)
+        candidate = self.change_engine()
+        second = p.sign(candidate, self.d / 'admin', p.POLICY)
+        body = p.pack(second)
+        self.assertFalse(r.stage(body, False)['staged'])
+        self.assertEqual(p.parse((r.CONFIG / 'next.json').read_bytes()), self.signed)
+        self.assertEqual(p.parse((r.STORE / 'head.json').read_bytes())['revision'], 1)
+
+        # The old record proves history only. Neither boot nor live status may use it.
+        with self.assertRaisesRegex(ValueError, 'different engine'):
+            r.activate(Mock())
+        state = dict(boot='e' * 32, envelope=self.signed, digest=p.sha(p.pack(self.msg)),
+                     handle=5, port=44, cookie='socket-a', rules=p.ZERO)
+        r.write(r.RUN / 'state.json', p.pack(state))
+        with patch.object(r, 'boot_id', return_value=state['boot']):
+            with self.assertRaisesRegex(ValueError, 'different engine'):
+                r.check_live(Mock())
+        self.assertTrue(r.stage(body, True)['staged'])
+        self.assertEqual(r.committed(), second)
+        with self.assertRaisesRegex(ValueError, 'nonconsecutive'):
+            r.stage(body, True)
+
+    def test_engine_upgrade_requires_verified_history(self):
+        plan = self.setup_ledger()
+        r.stage(p.pack(self.signed), True)
+        plan.reset_mock()
+        candidate = self.change_engine()
+        for change, error in [({'engine': self.msg['engine']}, 'different engine'),
+                              ({'previous': 'a' * 64}, 'nonconsecutive'),
+                              ({'revision': 3}, 'nonconsecutive')]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
+                doc = p.sign(dict(candidate, **change), self.d / 'admin', p.POLICY)
+                r.stage(p.pack(doc), True)
+
+        body = p.pack(p.sign(candidate, self.d / 'admin', p.POLICY))
+        other = p.sign(dict(self.msg, rules=RULES + ' '), self.d / 'admin', p.POLICY)
+        for prior, error in [(dict(other, message=self.msg), 'signature rejected'),
+                             (other, 'rollback')]:
+            r.write(r.CONFIG / 'next.json', p.pack(prior))
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                r.stage(body, True)
+        plan.assert_not_called()
+        self.assertEqual(p.parse((r.STORE / 'head.json').read_bytes())['revision'], 1)
+
+    def test_interrupted_write(self):
+        dest = self.d / 'atomic-write'
+        dest.write_bytes(b'old')
+        with patch.object(r,'safe'), patch.object(os,'replace',side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                r.write(dest,b'new')
+        self.assertEqual(dest.read_bytes(), b'old')
+
+    def test_readback_before_success(self):
+        net = Mock(port=22,cookie='cookie')
+        net.info.side_effect = [None,nf.Table(4,4,0)]
+        with patch.object(r,'RUN',self.d), patch.object(r,'committed',return_value=self.signed), \
+             patch.object(r,'read',return_value=p.pack(dict(compiled=p.sha(p.pack(p.normalize(dump()))),digest=p.sha(p.pack(self.msg))))), \
+             patch.object(r,'plan',return_value=p.normalize(dump())), patch.object(p,'nft') as nft, \
+             patch.object(r,'live_rows',return_value=[]), patch.object(r,'write') as record:
+            with self.assertRaisesRegex(ValueError,'mismatch'):
+                r.activate(net)
+            record.assert_not_called()
+            self.assertEqual(nft.call_count,2)
+            net.adopt.assert_called_once_with(4)
+
+    def test_bad_orphan_no_state(self):
+        net = Mock()
+        net.info.side_effect = [None,nf.Table(4,0,0)]
+        with patch.object(r,'RUN',self.d), patch.object(r,'committed',return_value=self.signed), \
+             patch.object(r,'read',return_value=p.pack(dict(compiled=p.sha(p.pack(p.normalize(dump()))),digest=p.sha(p.pack(self.msg))))), \
+             patch.object(r,'plan',return_value=p.normalize(dump())), patch.object(p,'nft'), \
+             patch.object(r,'write') as record:
+            with self.assertRaisesRegex(ValueError,'orphan'):
+                r.activate(net)
+            record.assert_not_called()
+            net.adopt.assert_not_called()
+
+    def test_tamper(self):
+        for delta in ({'revision':2}, {'rules':RULES + ' '}, {'action':'disable'}, {'host':'0'*32}):
+            envelope = dict(self.signed, message=dict(self.msg, **delta))
+            with self.assertRaises(ValueError):
+                p.verify(envelope, self.pubs['admin'], p.POLICY, self.d)
+
+    def test_mismatched_keys(self):
+        with self.assertRaises(ValueError):
+            p.verify(self.signed, self.pubs['grant'], p.POLICY, self.d)
+        with self.assertRaises(ValueError):
+            p.successor(None, self.msg, HOST, self.pubs['grant'])
+
+    def test_namespace_binding(self):
+        forged = p.sign(self.msg, self.d/'admin', p.JOB)
+        with self.assertRaises(ValueError):
+            p.verify(forged, self.pubs['admin'], p.POLICY, self.d)
+
+    def test_signer_input(self):
+        for value in ('dummy', self.pubs['admin'] + '\n' + self.pubs['grant'],
+                      'ssh-ed25519 AAAA', 'sk-ssh-ed25519@openssh.com AAAA'):
+            with self.assertRaises(ValueError):
+                p.keyline(value)
+
+    def test_successor(self):
+        next_msg = dict(self.msg, revision=2, previous=p.sha(p.pack(self.msg)))
+        p.successor(self.msg, next_msg, HOST, self.pubs['admin'])
+        p.successor(self.msg, dict(next_msg, action='disable', rules=''), HOST, self.pubs['admin'])
+        for delta in ({'revision':3}, {'previous':'1'*64}, {'host':'2'*32}, {'engine':'9'*64},
+                      {'action':'disable'}, {'revision':True}, {'extra':0}):
+            with self.assertRaises(ValueError):
+                p.successor(self.msg, dict(next_msg, **delta), HOST, self.pubs['admin'])
+        with self.assertRaises(ValueError):
+            p.successor(next_msg, self.msg, HOST, self.pubs['admin'])
+
+    def test_job_replay_and_binding(self):
+        stub = Mock()
+        stub.grant.return_value = 59500
+        state = dict(envelope=self.signed, boot='e'*32, digest='a'*64)
+        with tempfile.TemporaryDirectory(dir=self.d) as folder, patch.object(r, 'RUN', Path(folder)), \
+             patch.object(r, 'check_live', return_value=state), patch.object(r, 'group', return_value=(1025, True)):
+            for field in ('boot','host','policy'):
+                msg = dict(job(), **{field:'0'*len(job()[field])})
+                with self.assertRaises(ValueError):
+                    r.authorize(stub, state, p.sign(msg, self.d/'grant', p.JOB), False)
+            stub.grant.assert_not_called()
+            env = p.sign(job(), self.d/'grant', p.JOB)
+            self.assertEqual(r.authorize(stub, state, env, False)['status'], 'granted')
+            with self.assertRaisesRegex(ValueError, 'consumed'):
+                r.authorize(stub, state, env, False)
+            with self.assertRaisesRegex(ValueError, 'populated'):
+                r.authorize(stub, state, env, True)
+            stub.grant.assert_called_once()
+            stub.revoke.assert_not_called()
+
+    def test_no_retry_after_uncertain_commit(self):
+        stub = Mock()
+        stub.grant.side_effect = TimeoutError('acknowledgment lost')
+        state = dict(envelope=self.signed, boot='e'*32, digest='a'*64)
+        env = p.sign(job(), self.d/'grant', p.JOB)
+        with tempfile.TemporaryDirectory(dir=self.d) as folder, patch.object(r, 'RUN', Path(folder)), \
+             patch.object(r, 'group', return_value=(1025, True)):
+            with self.assertRaises(TimeoutError):
+                r.authorize(stub, state, env, False)
+            with self.assertRaisesRegex(ValueError, 'consumed'):
+                r.authorize(stub, state, env, False)
+            stub.grant.assert_called_once()
+
+    def test_approval_cli(self):
+        with tempfile.TemporaryDirectory(dir=self.d) as folder, patch.object(os, 'geteuid', return_value=1000), \
+             patch.dict(cli.__globals__, ask=lambda _: 'SIGN'), redirect_stdout(io.StringIO()):
+            dest = Path(folder)/'out'
+            cli(['sign', '--host', HOST, '--revision','1', '--rules',str(BASE/'guard.nft'),
+                 '--grants',str(self.d/'grant.pub'), '--key',str(self.d/'admin'), '--out',str(dest)])
+            self.assertEqual(p.verify(p.parse(dest.read_bytes()), self.pubs['admin'], p.POLICY, self.d), self.msg)
+
+    def test_no_grant_without_cgroup(self):
+        stub = Mock()
+        with patch.object(r, 'RUN', self.d), patch.object(r, 'group', return_value=(1025,False)):
+            with self.assertRaisesRegex(ValueError, 'gate'):
+                r.authorize(stub, dict(envelope=self.signed, boot='e'*32, digest='a'*64),
+                            p.sign(job(), self.d/'grant', p.JOB), False)
+            stub.grant.assert_not_called()
+
+    def test_active_checks(self):
+        net = Mock(port=44, cookie='socket-a')
+        net.info.return_value = nf.Table(5, 6, 44)
+        rows = p.normalize(dump())
+        state = dict(boot='e'*32, envelope=self.signed, digest=p.sha(p.pack(self.msg)),
+                     handle=5, port=44, cookie='socket-a', rules=p.sha(p.pack(rows)))
+        with patch.object(r,'read',return_value=p.pack(state)), patch.object(r,'approved',return_value=self.msg), \
+             patch.object(r,'boot_id',return_value='e'*32), patch.object(r,'live_rows',return_value=rows):
+            self.assertEqual(r.check_live(net), dict(state, forward_in_table=False))
+            for wrong in (None, nf.Table(5,4,0), nf.Table(6,6,44), nf.Table(5,6,77)):
+                net.info.return_value = wrong
+                with self.assertRaises(ValueError):
+                    r.check_live(net)
+            net.info.return_value = nf.Table(5,6,44)
+            net.cookie = 'other'
+            with self.assertRaises(ValueError):
+                r.check_live(net)
+            net.cookie = 'socket-a'
+            rows.clear()
+            with self.assertRaises(ValueError):
+                r.check_live(net)
+
+    def test_no_takeover(self):
+        net = Mock()
+        with patch.object(r, 'RUN', self.d), patch.object(r,'committed',return_value=self.signed), \
+             patch.object(p, 'nft') as nft:
+            with self.assertRaisesRegex(ValueError, 'existing table'):
+                r.activate(net)
+            net.adopt.assert_not_called()
+            nft.assert_not_called()
+
+    def test_disable_never_deletes(self):
+        net = Mock()
+        net.info.return_value = None
+        with patch.object(r, 'RUN', self.d), patch.object(r,'committed',
+             return_value=dict(self.signed,message=dict(self.msg,action='disable'))), patch.object(p,'nft') as nft:
+            self.assertIn('disabled',r.activate(net)['status'])
+            nft.assert_not_called()
+
+
+class Wire(unittest.TestCase):
+    def test_table_fields(self):
+        raw = nf.attr(1,b'lock_guard\0') + nf.attr(2,struct.pack('!I',6))
+        raw += nf.attr(4,struct.pack('!Q',10)) + nf.attr(7,struct.pack('!I',81))
+        self.assertEqual(nf.table_info(raw), nf.Table(10,6,81))
+        with self.assertRaises(ValueError):
+            nf.table_info(raw[:-1])
+
+    def test_bad_attributes(self):
+        for raw in (b'a', bytes(4), nf.attr(4,b'ab')*2, b'\x08\0\x01\0'):
+            with self.assertRaises(ValueError):
+                nf.attrs(raw)
+
+    def test_bad_frames(self):
+        for raw in (b'a', bytes(17), nf.packet(16,32)[:-1]):
+            with self.assertRaises(ValueError):
+                list(nf.frames(raw))
+
+    def test_tuple(self):
+        key = nf.lease_key(1, '192.0.2.1', 443)
+        self.assertEqual(key, (1).to_bytes(8,sys.byteorder) + bytes.fromhex('c000020101bb0000'))
+        element = nf.element('udp',key,10000)
+        attrs = nf.attrs(element)
+        self.assertEqual(attrs[2], b'udp4\0')
+        item = nf.attrs(nf.attrs(attrs[3])[1])
+        self.assertEqual(nf.attrs(item[1])[1],key)
+        self.assertEqual(nf.number(item[4],8),10000)
+
+    def test_expiry(self):
+        key = nf.lease_key(12,'192.0.2.10',443)
+        item = (nf.attr(0x8001, nf.attr(1,key)) + nf.attr(8,b'') +
+                nf.attr(4, struct.pack('!Q', 10000)) + nf.attr(8,b'') + nf.attr(5, struct.pack('!Q', 8930)))
+        data = nf.attr(1,b'lock_guard\0') + nf.attr(2,b'tcp4\0') + nf.attr(0x8003,nf.attr(0x8001,item))
+        self.assertEqual(nf.expiration(data, 'tcp', key),8930)
+        with self.assertRaises(ValueError):
+            nf.expiration(data,'udp',key)
+        with self.assertRaises(ValueError):
+            nf.expiration(data,'tcp',bytes(16))
+
+    def test_adoption_requires_orphan(self):
+        for info in (None, nf.Table(1,0,0),nf.Table(1,6,108),nf.Table(5,4,0)):
+            net = Mock()
+            net.info.return_value = info
+            with self.assertRaises(ValueError):
+                nf.Netfilter.adopt(net,1)
+            net.exchange.assert_not_called()
+
+    def test_wrong_owner_after_ack(self):
+        net = Mock(port=77)
+        net.info.side_effect = [nf.Table(1,4,0), nf.Table(1,6,45)]
+        with self.assertRaises(ValueError):
+            nf.Netfilter.adopt(net,1)
+
+    def test_netlink_transactions(self):
+        sock = Mock(family=socket.AF_NETLINK)
+        sock.getsockopt.side_effect = [12, b'1'*8]
+        sock.getsockname.return_value = (99,0)
+        sock.sendto.side_effect = lambda data, peer: len(data)
+        n = nf.Netfilter(sock)
+        def ack(error=0, peer=(0,0), flags=0):
+            def get(size):
+                batch = sock.sendto.call_args[0][0]
+                parts = list(nf.frames(batch))
+                self.assertEqual([x[0] for x in parts], [16, 0xa0c, 17])
+                self.assertEqual(parts[1][1], nf.REQUEST|nf.ACK|nf.EXCL|nf.CREATE)
+                frame = nf.HEADER.pack(36,2,0,parts[1][2],99)+struct.pack('=i',error)+batch[20:36]
+                return frame, [], flags, peer
+            return get
+        for receive, failure in [(ack(),None), (ack(-errno.EPERM),PermissionError),
+                                 (ack(peer=(44,0)),ValueError), (ack(flags=socket.MSG_TRUNC),ValueError)]:
+            sock.recvmsg.side_effect = receive
+            if failure:
+                with self.assertRaises(failure):
+                    n.exchange(12,b'',flags=nf.CREATE|nf.EXCL)
+            else:
+                n.exchange(12,b'',flags=nf.CREATE|nf.EXCL)
+
+    def test_reject_invalid_milliseconds(self):
+        for ms in (0,-1,True,7200001):
+            with self.assertRaises(ValueError):
+                nf.element('tcp',bytes(16),ms)
+
+    def test_timeout_readback_required(self):
+        for remaining in (0, 20000):
+            net = Mock()
+            net.remaining.return_value = remaining
+            with self.assertRaises(ValueError):
+                nf.Netfilter.grant(net,'tcp',bytes(16),10000)
+
+
+if __name__ == '__main__':
+    unittest.main()

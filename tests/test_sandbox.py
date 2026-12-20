@@ -16,7 +16,39 @@ def launch(*args, **options):
     return subprocess.run([SANDBOX, *args], capture_output=True, timeout=10, **options)
 
 
+class SnapshotTests(unittest.TestCase):
+    """Exercise input validation directly, before any Bubblewrap setup."""
+
+    def test_snapshot_is_a_copy(self):
+        snapshot = runpy.run_path(str(SANDBOX))['snapshot']
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'chosen'
+            path.write_bytes(b'first')
+            name, data = snapshot(str(path))
+            path.write_bytes(b'second')
+            self.assertEqual((name, data), ('chosen', b'first'))
+
+    def test_snapshot_name_and_size_limits(self):
+        snapshot = runpy.run_path(str(SANDBOX))['snapshot']
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ('.hidden', '-option', 'a' * 129):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'ASCII filename'):
+                    snapshot(str(Path(tmp) / name))
+            path = Path(tmp) / 'oversized'
+            with path.open('wb') as f:
+                f.truncate(16 * 1024 * 1024 + 1)
+            with self.assertRaisesRegex(ValueError, '16 MiB'):
+                snapshot(str(path))
+
+
 class SandboxTests(unittest.TestCase):
+    def assert_refused(self, reason, *args):
+        # Setup failures also return 125. Require the intended validation error.
+        result = launch(*args)
+        self.assertEqual(result.returncode, 125, result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertEqual(result.stdout, b'')
+
     def test_self_check(self):
         result = launch('--check')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -92,23 +124,26 @@ class SandboxTests(unittest.TestCase):
             (base / 'link').symlink_to(source)
             (base / 'alias').symlink_to(base, target_is_directory=True)
             os.mkfifo(base / 'fifo')
-            for args in [('--file', base / 'link'), ('--file', base / 'alias/plain'),
-                         ('--file', base / 'fifo'), ('--file', source, '--file', source),
-                         ('--file', '/proc/version')]:
+            cases = [
+                (b'openat2 (no symlinks)', ('--file', base / 'link')),
+                (b'openat2 (no symlinks)', ('--file', base / 'alias/plain')),
+                (b'only regular files', ('--file', base / 'fifo')),
+                (b'duplicate input name', ('--file', source, '--file', source)),
+                (b'unsupported pseudo-filesystem', ('--file', '/proc/version')),
+            ]
+            for reason, args in cases:
                 with self.subTest(args):
-                    result = launch(*args, 'echo', 'unexpected')
-                    self.assertEqual(result.returncode, 125, result.stderr)
-                    self.assertEqual(result.stdout, b'')
+                    self.assert_refused(reason, *args, 'echo', 'unexpected')
 
     def test_executable_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             program = Path(tmp) / 'test-command'
             program.write_text('#!/bin/sh\nprintf "%s" "$1"\n')
             program.chmod(0o600)
-            self.assertEqual(launch('--exec-file', program).returncode, 125)
+            self.assert_refused(b'executable input must be executable', '--exec-file', program)
             if os.statvfs(tmp).f_flag & os.ST_NOEXEC:
                 program.chmod(0o700)
-                self.assertEqual(launch('--exec-file', program).returncode, 125)
+                self.assert_refused(b'executable input must be executable', '--exec-file', program)
                 return
             program.chmod(0o700)
             result = launch('--exec-file', program, 'literal $value')

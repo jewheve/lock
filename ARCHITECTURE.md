@@ -2,7 +2,7 @@
 
 ## Independent tools
 
-**Decision.** Separate host policy enforcement from temporary grant requests. The [network guard](NETWORK-GUARD.md) and `sandbox` must each work independently. A live `allow-network` grant depends on the guard. Today the guard and client still share [one executable](allow-network).
+**Decision.** Separate host policy enforcement from temporary grant requests. The [network guard](NETWORK-GUARD.md) and `sandbox` must each work independently. A live `allow-network` grant depends on the guard. The [legacy combined tool](allow-network) still shares both roles. The [standalone candidate](guard/README.md) includes a separate short-lived worker and a dedicated client command. See [validation limits](guard/VALIDATION.md).
 
 - [`sandbox`](sandbox) confines one program and its children. Under the adopted design, each job starts without Internet or LAN access. The user can opt into either or both for that job without changing the host firewall.
 - The network guard enforces the [host defaults](NETWORK-GUARD.md#planned-host-policy) for Internet, LAN and host loopback, including for jobs outside the sandbox. The guard owns firewall changes and validates exceptions. It can enforce its policy without a grant client.

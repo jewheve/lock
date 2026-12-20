@@ -1,0 +1,30 @@
+[Unit]
+Description=Process one lock-guard request
+DefaultDependencies=no
+Requires=lock-guard.socket
+After=local-fs.target lock-guard.socket
+Before=shutdown.target
+Conflicts=shutdown.target
+# Each short job starts this oneshot for status, admission and release.
+# Allow a burst of concurrent clients while keeping a finite start limit.
+StartLimitIntervalSec=10s
+StartLimitBurst=32
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lock-guard _worker
+RemainAfterExit=no
+TimeoutStartSec=80s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
+ProtectSystem=strict
+ReadWritePaths=/run/lock-guard
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0

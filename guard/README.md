@@ -1,0 +1,262 @@
+# lock network guard
+
+Experimental build for review, 20 December 2026. Start in a disposable VM with an independent console and a tested snapshot. **Keep this build off remote servers and sensitive systems.** [Test 2](VALIDATION.md) covers specific lab configurations. Blocking outbound traffic can disrupt DNS, DHCP, IPv6, updates and administrative access.
+
+[Release gates](ACCEPTANCE.md) · [Test results](VALIDATION.md) · [Owner rules](guard.nft) · [Fixed rules](engine.nft) · [Optional forwarding example](examples/forward.nft) · [Implementation references](REFERENCES.md)
+
+## What the guard does
+
+The guard manages one nftables table, `inet lock_guard`, in the system network namespace. The owner writes native nftables rules and signs each revision on a trusted machine. systemd opens a Netfilter socket and holds its file descriptor between short-lived worker processes. The kernel filters packets and expires temporary grants. No guard process stays running while idle. The socket unit stays active, and the client waits for a temporary job until it finishes.
+
+| Scope | Behavior of the supplied policy |
+| --- | --- |
+| OUTPUT | Blocks new outbound Internet and LAN connections by default. Allows traffic on `lo`. |
+| INPUT | Adds no input chain. The host firewall decides whether to accept inbound SSH. OUTPUT permits tracked replies to established inbound connections. |
+| FORWARD | The example has no forwarding chain. The owner decides which forwarding rules to put in the protected table. Job grants leave forwarding unchanged. |
+| IPv6 | Allows tracked replies and loopback. Blocks new outbound connections by default. Neighbor discovery and address configuration may need explicit rules. |
+| Temporary grants | One unprivileged account, one cgroup v2 job, one numeric IPv4 destination, one port and either TCP or UDP for 10 to 7,200 seconds. |
+| Virtual machines | A guard inside a guest covers only the guest's table. Owning a table on the host gives the guard no control over tables managed by libvirt or firewalld. |
+
+### Security boundary
+
+[Test 2](VALIDATION.md) exercised direct changes by a separate UID 0 process with effective `CAP_NET_ADMIN`. Six operations succeeded on a control copy and failed on the owned table. This depends on maintaining ownership of the Netfilter socket. Closing its last reference leaves a persistent table without that protection.
+
+An administrator who can replace the verifier or trusted keys, control PID 1, pass the socket to another process or change cgroup membership can undermine this design. Restrict those powers through independent system policy and review the boot path. This build includes no deployment-ready SELinux or AppArmor policy. It cannot guarantee protection against delegation to another service, routing changes or denial of service.
+
+## Requirements
+
+- Use a 64-bit Linux test system whose architecture matches the UAPI constants in the [compatibility check](tests/check_uapi.c). Test Linux 6.9 or later with `owner`, `persist`, `nf_tables`, `inet`, connection tracking, `nft_socket`, FIB and cgroup v2 support. Check the actual features even on newer kernels.
+- Run systemd as PID 1. The target is systemd 257 with Netfilter Netlink socket support and a `systemd-run` that accepts `--expand-environment=no`. Avoid containers that share the host network namespace.
+- Install Python 3.12 or later at `/usr/bin/python3` with `os.unshare` and glibc. There are no pip dependencies. The guard expects `/usr/sbin/nft` with JSON, both table flags and concatenated key types, and `/usr/bin/ssh-keygen` with SSHSIG support. Tests also require make, a C compiler and recent Linux headers.
+- Keep the signer's clock close to the host clock. Use a static IPv4 address for the first trial. Have a way to transfer files and signatures while disconnected.
+- Keep the legacy `allow-network --lock` lab disabled while using this guard. Use `lock-guard run` for temporary grants. The `sandbox` tool remains independent. A network grant provides no file isolation.
+
+Install dependencies while the machine still has network access. On Debian 13 or an Ubuntu release with compatible packages, start with the following commands.
+
+```sh
+sudo apt-get update
+sudo apt-get install --no-install-recommends python3 make gcc libc6-dev linux-libc-dev nftables openssh-client iproute2
+```
+
+On Fedora, install the equivalent packages.
+
+```sh
+sudo dnf install python3 make gcc glibc-devel kernel-headers nftables openssh-clients iproute
+```
+
+Check where the distribution installs `nft`. Never create a link to an untrusted binary. Avoid enabling another nftables service to load these files. Review other services that manage their own rules.
+
+## 1. Test before installation
+
+Run the examples from the `guard/` directory of a trusted checkout. Compare the checksums with your saved review copy. The manifest detects changes to the files. Anyone who can replace the manifest can also replace its checksums.
+
+```sh
+sha256sum -c SHA256SUMS
+/usr/bin/python3 --version
+systemctl --version
+/usr/sbin/nft --version
+test -e /sys/fs/cgroup/cgroup.controllers
+make test
+```
+
+The [Test 2 entry point](../tests/test_2.py) runs offline checks by default. Run `/usr/bin/python3 -IBS ../tests/test_2.py -v` to run them separately. Review the code before running the kernel test. Run it only on an isolated test machine.
+
+```sh
+sudo /usr/bin/python3 -IBS ../tests/test_2.py --ownership
+```
+
+Test 2 requires UID 0 with the full UID mapping and effective `CAP_NET_ADMIN`. The test creates a network namespace in its own process and checks that it is distinct from the host and empty before invoking `nft`. Only inside that namespace does it exercise a ruleset flush with a control table, ownership transfer, last close, timed element insertion and removal. It configures no interfaces and starts no services. Exit code 77 means the test could not complete. Stop on any nonzero exit. This test does not exercise PID 1 or send packets.
+
+For the packet test, use a trusted local directory on the test machine. The test runs in a randomly named unit under `system.slice` and connects two new namespaces with a veth pair. Neither namespace connects to the host network. The test expects iproute2 at `/usr/sbin/ip`.
+
+```sh
+unit="lg$(tr -d '-' < /proc/sys/kernel/random/uuid)"
+sudo systemd-run --unit="$unit.service" --slice=system.slice --service-type=exec \
+  --wait --pipe --collect /usr/bin/python3 -IBS "$PWD/../tests/test_2.py" --traffic
+```
+
+The peer checks actual TCP and UDP delivery. Replies to both new and existing inbound connections must pass. UDP must fail before a grant, after revocation and on the wrong port. Outbound TCP data must stop when the grant expires. Test real SSH, client approval and worker exit separately. Stop if any check fails.
+
+The [Test 2 workflow](../.github/workflows/guard-test-2.yml) also builds a disconnected Debian guest for the installed guard. It checks a signed job, concurrent denial, networkd dependencies and signed disablement over four boots. See [reproduction instructions](VALIDATION.md#reproduce-and-review). The worker permits up to 32 starts per 10 seconds to accommodate short jobs. Each job normally requests status, admission and release. A failed owner check refuses the request before dispatch.
+
+## 2. Create two keys on the owner's machine
+
+Run these commands as an ordinary user in a trusted checkout on a separate administration machine. Give each key a different passphrase. Keep both private keys on that machine and disable SSH agent forwarding to the host. A signature proves possession of a key. It cannot prove that the operator entered a passphrase for each action.
+
+```sh
+umask 077
+mkdir -p "$HOME/.ssh"
+ssh-keygen -t ed25519 -a 64 -f "$HOME/.ssh/lock-admin"
+ssh-keygen -t ed25519 -a 64 -f "$HOME/.ssh/lock-jobs"
+ssh-keygen -lf "$HOME/.ssh/lock-admin.pub"
+```
+
+Transfer only `lock-admin.pub` through a trusted channel for initial enrollment. The signed policy includes the public grant key and binds it to that revision. Keep a separate recovery copy of the administration key. There is no unrestricted ownership reset command.
+
+## 3. Install the files without activating the guard
+
+Check that the target paths are free of conflicting installations. Preview the installation as an unprivileged user.
+
+```sh
+stage_dir="$(mktemp -d)"
+make DESTDIR="$stage_dir" install
+find "$stage_dir" -type f -print
+```
+
+Review the files, compare the public key fingerprint with the owner's copy and use the test machine's console for installation and enrollment.
+
+```sh
+sudo make install
+sudo systemctl daemon-reload
+sudo make verify-units
+ssh-keygen -lf ./lock-admin.pub
+sudo /usr/local/sbin/lock-guard enroll ./lock-admin.pub
+sudo /usr/local/sbin/lock-guard identity
+```
+
+Record the 32-digit hexadecimal `host` value on the owner's machine alongside the key fingerprint and machine identity. Enrollment deliberately rejects a second attempt. Never clone this identity onto another host. Installation and enrollment leave the live firewall unchanged.
+
+## 4. Edit and sign native nftables rules
+
+Start from [guard.nft](guard.nft). The guard expects a single table whose declaration begins exactly with `table inet lock_guard {` and a regular chain named `outbound`. For example, these rules allow loopback and access to a printer.
+
+```nft
+oifname "lo" accept
+ip daddr 192.168.50.20 tcp dport 631 accept
+```
+
+- To allow an entire LAN, replace the printer rule with a rule such as `ip daddr 192.168.50.0/24 accept`. Substitute the actual network. To block loopback by default, remove the `lo` rule. To allow Internet destinations, write native rules and specify local and reserved address exceptions explicitly.
+- The engine accepts tracked replies before evaluating the owner's rules. A final verdict in `outbound` takes precedence over grants. A catch-all drop there also blocks grants. Let grant-eligible traffic reach the end of the chain. [engine.nft](engine.nft) supplies the default drop.
+- To include forwarding, add a `filter` base chain named `forward` inside this table using your own policy. The [example](examples/forward.nft) is for a lab. The guard never migrates rules automatically. Forwarding in other tables remains outside its protection. If rules span several tables or share one with INPUT, review table ownership and test the complete path before claiming protection.
+- Use one ASCII file of at most 64 KiB without includes, global commands or escape characters. Omit extra tables, INPUT, other hooks, helper chains, maps and mutable sets. The engine reserves `tcp4`, `udp4` and `guard_output`. The guard also rejects certain jumps, packet modifications and delegation mechanisms. It accepts a limited subset of native nftables syntax. The owner remains responsible for rule semantics and priority.
+- Review the entire policy on the signing machine, including the engine. Never load either file directly into the host firewall with `nft`.
+
+On the owner's machine, enter the host ID recorded through the trusted channel and sign the first revision.
+
+```sh
+read -r HOST
+./lock-guard sign --host "$HOST" --revision 1 \
+  --key "$HOME/.ssh/lock-admin" --grants "$HOME/.ssh/lock-jobs.pub" \
+  --rules guard.nft --out policy-1.json
+```
+
+Save the digest printed by the signer alongside the package. Transfer a copy of `policy-1.json` to the host and use the console.
+
+```sh
+sudo /usr/local/sbin/lock-guard check ./policy-1.json
+sudo /usr/local/sbin/lock-guard stage ./policy-1.json
+sudo /usr/local/sbin/lock-guard identity
+```
+
+`check` verifies the signature and revision and tests compilation and ownership acquisition in an isolated network namespace. The host firewall stays unchanged. `stage` repeats these checks and records the package for the next boot. Compare `digest` with the signer's record. `check` accepts only the next revision. After staging, use `identity` to inspect the recorded revision.
+
+## 5. Test boot and verify ownership
+
+**Never start the boot unit manually during an ordinary session.** There is a short interval between the exit of `nft` and the persistent socket taking ownership. Keep the external network disconnected and untrusted programs stopped through final verification. systemd ordering alone cannot establish a trusted boot. Disconnect the VM's link from outside the guest for the first trial. If the initramfs or another manager brings up the network early, resolve that path before proceeding.
+
+Identify the service that actually configures networking. This example uses NetworkManager. For systemd-networkd, first confirm the service name and then substitute it in the drop-in path and verification command. Check the role of the service, avoid overwriting any existing drop-in and rehearse recovery from independent media.
+
+```sh
+systemctl is-active NetworkManager.service systemd-networkd.service
+sudo install -D -m 0644 examples/network-manager.conf \
+  /etc/systemd/system/NetworkManager.service.d/60-lock-guard.conf
+sudo systemctl daemon-reload
+sudo systemd-analyze verify lock-guard.socket lock-guard.service lock-guard-boot.service NetworkManager.service
+sudo systemctl enable lock-guard-boot.service
+```
+
+Omit `--now`. Check the dependencies for cycles and reboot the disposable machine from its console. A guard failure must prevent the selected manager from starting. This dependency leaves independent paths to network access uncovered.
+
+```sh
+sudo systemctl status lock-guard-boot.service lock-guard.socket --no-pager
+sudo /usr/local/sbin/lock-guard status
+sudo /usr/local/sbin/lock-guard status
+sudo /usr/sbin/nft -n list table inet lock_guard
+systemctl show lock-guard.service -p ActiveState -p MainPID
+```
+
+Both status checks should show `owned` with the same policy digest, owner port ID and table handle. Expect `active (exited)` for the boot unit and `active (listening)` for the socket. After the worker exits, expect `MainPID=0`. A status report describes the instant of inspection. Test actual packet delivery separately. Keep the system out of service until external acceptance tests pass.
+
+## 6. Grant temporary access to one job
+
+Set up an unprivileged account named `alice` and an HTTP listener on the lab network, or adjust the example to match your setup. Approval requires a local terminal. Keep secrets out of command arguments. The signature covers the initial executable's identity, digest and arguments. Files that the program loads later may change independently.
+
+```sh
+sudo /usr/local/sbin/lock-guard run --user alice --ip 192.168.50.20 \
+  --port 8080 --proto tcp --seconds 30 -- /usr/bin/curl http://192.168.50.20:8080/
+```
+
+The client creates a transient service that waits for approval. Copy the challenge to the owner's machine. Enter the active policy digest saved from the signer. A staged revision may differ from the running one.
+
+```sh
+read -r POLICY
+./lock-guard approve --host "$HOST" --policy "$POLICY" --key "$HOME/.ssh/lock-jobs"
+```
+
+Review the fields and return only the signature within 150 seconds. The worker consumes the approval before modifying the set. If the outcome is unclear, investigate before making another request. The signing machine opens no general session and keeps its passphrase local.
+
+The worker inserts the cgroup ID, destination address and port into a timed kernel set for TCP or UDP. It checks the remaining lifetime before the client lets the job start. Packets that rely on a grant need a matching set element even on an established connection. The owner's general allow rules continue to apply after a grant expires.
+
+The client attempts early removal on job exit and may stop a job that runs past the deadline. Expiry follows the kernel clock. Restoring a VM snapshot can affect that clock and the grant state. This client accepts no DNS names, wildcard grants or root jobs.
+
+## 7. Change the policy or disable the guard
+
+Persistent changes take effect on the next trusted boot. Use the digest from your independent record of the last successfully staged revision. Never rely solely on a value supplied by an untrusted host. Sign only one policy per revision number. To rotate the grant key, include the new public key in the next revision.
+
+```sh
+read -r PREVIOUS
+./lock-guard sign --host "$HOST" --revision 2 --previous "$PREVIOUS" \
+  --key "$HOME/.ssh/lock-admin" --grants "$HOME/.ssh/lock-jobs.pub" \
+  --rules guard.nft --out policy-2.json
+```
+
+To disable the guard, use `--disable` in place of `--rules guard.nft` in the next revision. The signer requires the administration key and the confirmation `DISABLE`. Transfer, check and stage the signed package as before. Staging leaves the running table in place until reboot. On the disabling boot, the boot unit completes and lets the network manager start without creating a guard table. Expect `status` and job grants to fail then. Verify the replacement firewall before disabling the guard.
+
+The socket offers no password-based unlock or general live rule editor. To restore older rules, sign their contents again at a higher revision. Changing a key's passphrase cannot revoke existing copies of that key. If the administration key is lost or needs replacement, regain control of the host, review the history and enroll again in a trusted offline environment.
+
+### Upgrading the fixed engine
+
+Any change to `engine.nft`, including a comment, changes its digest. Plan the upgrade on a disconnected test VM with console access. Keep a backup of the old build, signed policy and revision record together.
+
+1. On the trusted signer, review the new engine and sign the next revision with that build. Use the previous policy digest from your independent record.
+2. Install the matching build on the isolated VM. Keep its enrollment and revision record intact. Run `check` and `stage` on the new signed package before rebooting.
+3. Verify the new revision with `identity`, then repeat the boot and ownership checks in section 5 before reconnecting.
+
+During this transition, `check` and `stage` verify the previous signature and revision against the local record. Only that previous revision may reference the old engine. Boot, `identity` and live checks still reject a policy whose engine differs from the installed file. Staging alone never switches the running policy.
+
+## 8. Troubleshooting, recovery and removal
+
+```sh
+sudo journalctl -b -u lock-guard-boot.service -u lock-guard.socket -u lock-guard.service --no-pager
+sudo /usr/local/sbin/lock-guard identity
+```
+
+| Symptom | Response |
+| --- | --- |
+| Invalid signature, host ID or engine digest | Compare the files, identity and key with the owner's records. Keep all checks enabled. |
+| Compilation failure or missing feature | Check the kernel, nft version, owner rules and system restrictions. Never fall back to an unowned table. |
+| Lost ownership, socket mismatch or missing worker receipt | Disconnect the network externally, preserve the logs and recover through a trusted boot. Avoid restarting the socket to regain ownership on a live system. |
+| Failure after table creation | A persistent table may remain without an owner. The guard leaves it in place. Keep the network isolated and use the recovery console. |
+| Interrupted `stage` | The policy and revision record are each replaced atomically, in separate operations. Restore the signed package matching the digest in the last trusted record from your external backup. If you cannot verify the pair, restore the entire test snapshot in isolation. |
+
+Closing the last reference to the socket releases ownership even if the table remains. Avoid stopping or restarting the socket unit during routine maintenance. Never flush the entire firewall. If boot fails, isolate the network externally and start from trusted recovery media. Save every affected file before attempting repairs. Restore a matching set of rules, revision record, key and program, or restore the clean pre-test snapshot. A snapshot may restore stale revisions. Check the latest independent record before reconnecting.
+
+For normal removal, sign and stage a disable revision, complete that boot and confirm that the table is absent and a replacement firewall works. Remove only the drop-in you installed for the network manager. Disable the boot unit and stop the socket as shown below. Back up and review the following dedicated files before removing them. Preserve the revision history and keys throughout service.
+
+| Path | Purpose |
+| --- | --- |
+| `/usr/local/sbin/lock-guard` and `/usr/local/lib/lock-guard/` | Symlink, executable, modules and engine |
+| `/etc/systemd/system/lock-guard{.socket,.service,-boot.service}` | Three system units |
+| `/etc/lock-guard/identity.json` and `/etc/lock-guard/next.json` | Enrollment identity and next-boot package |
+| `/var/lib/lock-guard/head.json` | Revision number and digests of the message and compiled policy |
+| `/run/lock-guard/` and `/run/lock-guard-ready/` | Boot state, worker receipts, consumed approvals and job launch gates |
+
+Run these maintenance commands only after confirming the disabled state and removing the correct drop-in. Reload systemd again after removing the unit files.
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl disable lock-guard-boot.service
+sudo systemctl stop lock-guard.socket
+```
+
+An unrestricted root account can replace root-owned files. The local revision record detects replacement of the policy file alone. Detecting replacement of both files or rollback of the entire disk requires a separate rollback-resistant reference. This build has no integrated verified boot, hardware counter, continuous monitor or automatic network shutdown on loss of ownership.
