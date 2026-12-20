@@ -3,6 +3,7 @@
 Run only as a dedicated lab unit in a disposable VM. No system unit edits.
 The two endpoints exchange fixed bytes. There is no remote command protocol.
 """
+from contextlib import contextmanager
 import errno
 import os
 from pathlib import Path
@@ -11,12 +12,14 @@ import socket
 import subprocess as sp
 import sys
 import time
+import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import nf
 import policy as p
 import runtime as r
+from tests.netns_lab import require_admin
 
 HOST, PEER = '192.0.2.1', '192.0.2.2'
 HOST6, PEER6 = '2001:db8::1', '2001:db8::2'
@@ -125,6 +128,114 @@ def observe(control, connection, op, expected, addr=None):
     expect(control, expected)
 
 
+def uid_round(control, phase, allowed):
+    """One child, one cgroup. Probe both peer ports before and after a UID change."""
+    cgroup = Path('/proc/self/cgroup')
+    original = cgroup.read_bytes()
+
+    def probe(sock, port, label, index):
+        # A late packet from another probe must never satisfy this one.
+        token = bytes([phase * 8 + index])
+        try:
+            sock.sendto(token, (PEER, port))
+        except OSError as exc:
+            if port in allowed or exc.errno not in (errno.EPERM, errno.EACCES):
+                raise
+        control.sendall(b'udp' if port == 18081 else b'other')
+        result = control.recv(64)
+        expected = token if port in allowed else b'none'
+        nf.need(result == expected, f'phase {phase} {label} UDP/{port}: '
+                f'expected {expected!r}, received {result!r}')
+
+    # This lab child starts as root and retains a saved UID solely for this
+    # controlled transition. Keep its groups fixed and use no external program.
+    os.setresuid(1200, 1200, 0)
+    nf.need(os.getresuid() == (1200, 1200, 0), 'user transition failed')
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as prior:
+        probe(prior, 18081, 'user', 1)
+        probe(prior, 18082, 'user', 2)
+        os.setresuid(0, 0, 0)
+        nf.need(os.getresuid() == (0, 0, 0), 'root transition failed')
+        nf.need(cgroup.read_bytes() == original, 'cgroup changed with UID')
+        probe(prior, 18081, 'root/reused', 3)
+        probe(prior, 18082, 'root/reused', 4)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as fresh:
+            probe(fresh, 18081, 'root/new', 5)
+            probe(fresh, 18082, 'root/new', 6)
+    nf.need(cgroup.read_bytes() == original, 'sender left its cgroup')
+
+
+@contextmanager
+def uid_sender(control, tag, ident):
+    # Fork before opening the Netfilter socket. The sender never holds it.
+    nf.need(ns('self') != ns(1), 'UID probes require the isolated lab')
+    rounds = [('control', (18081, 18082)), ('default', ()), ('grant', (18081,)),
+              ('revoked', ()), ('new-grant', (18082,)), ('expired', ())]
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    parent.settimeout(15)
+    child.settimeout(50)
+    pid = os.fork()
+    if pid == 0:
+        parent.close()
+        try:
+            os.setgroups([])
+            os.setresgid(1200, 1200, 1200)
+            for phase, (name, allowed) in enumerate(rounds, 1):
+                expect(child, name.encode())
+                uid_round(control, phase, allowed)
+                child.sendall(b'ok')
+        except BaseException:
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+    child.close()
+
+    def check(name):
+        parent.sendall(name.encode())
+        expect(parent, b'ok')
+        nf.need(r.group(tag) == (ident, True), 'lab cgroup identity changed')
+        print(f'Goal 2 UDP {name}: UID 1200 -> 0, reused and new sockets matched', flush=True)
+
+    try:
+        yield check
+    finally:
+        parent.close()
+        _, status = os.waitpid(pid, 0)
+    nf.need(os.waitstatus_to_exitcode(status) == 0, 'UID sender failed')
+
+
+def check_uid_grants(check, owner, ident, rows):
+    table = owner.info()
+    nf.need(table and table.flags == (nf.OWNER | nf.PERSIST) and table.owner == owner.port,
+            'lab table not owned')
+    check('default')
+    first = nf.lease_key(ident, PEER, 18081)
+    second = nf.lease_key(ident, PEER, 18082)
+    owner.grant('udp', first, 15000)
+    check('grant')
+    nf.need(owner.remaining('udp', first) > 0, 'first lease expired before revocation')
+    owner.revoke('udp', first)
+    check('revoked')
+    # Switch ports to positively check the previously denied listener.
+    owner.grant('udp', second, 6000)
+    check('new-grant')
+    remaining = owner.remaining('udp', second)
+    nf.need(0 < remaining <= 6020, 'second lease unavailable after UID change')
+    time.sleep(remaining / 1000 + 0.25)
+    try:
+        owner.remaining('udp', second)
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
+            raise
+    else:
+        raise ValueError('expected kernel expiry before final probes')
+    check('expired')
+    nf.need(owner.info() == table and r.live_rows(empty=True) == rows,
+            'ownership or static policy changed during UID probes')
+    print('PASS Goal 2: 36 peer observations across UID changes, revocation and expiry',
+          flush=True)
+
+
 def check_ipv6(control, udp6, loop6, *, blocked):
     # Start from the peer so that host traffic is a tracked reply. A successful
     # one-way receive on each side is required before testing the denials.
@@ -148,7 +259,7 @@ def incoming(control, server):
     return channel
 
 
-def exercise(control, ident):
+def exercise(control, ident, check_uid):
     # Use actual conntrack for the connection opened before installing the guard.
     source = (ROOT / 'guard.nft').read_text()
     rows = p.compile_native(source, ns(1))
@@ -165,6 +276,7 @@ def exercise(control, ident):
         observe(control, first, b'first', b'X')
         observe(control, udp, b'udp', b'X', (PEER, 18081))
         observe(control, udp, b'other', b'X', (PEER, 18082))
+        check_uid('control')
         sock.bind((0, 0))
         owner = nf.Netfilter(sock)
         p.nft(['-f','-'], p.installation(source))
@@ -172,6 +284,7 @@ def exercise(control, ident):
         nf.need(current is not None, 'no lab table')
         owner.adopt(current.handle)
         nf.need(r.live_rows(empty=True) == rows, 'wrong lab policy')
+        check_uid_grants(check_uid, owner, ident, rows)
         check_ipv6(control, udp6, loop6, blocked=True)
         observe(control, first, b'first', b'X')
         with incoming(control, server) as second:
@@ -203,6 +316,11 @@ def main():
     if not hasattr(os, 'unshare') or not all(Path(tool).is_file() for tool in (IP,p.NFT)):
         print('INCOMPLETE: Python 3.12+, nft and iproute2 required', file=sys.stderr)
         return 77
+    try:
+        require_admin()
+    except PermissionError as exc:
+        print('INCOMPLETE:', exc, file=sys.stderr)
+        return 77
     cg = Path('/proc/self/cgroup').read_text().strip()
     match = re.fullmatch(r'0::/system\.slice/(lg[0-9a-f]{32})\.service', cg)
     nf.need(match, 'use a dedicated system.slice lab unit as described in the guide')
@@ -229,7 +347,8 @@ def main():
         link('lgtest', HOST, HOST_MAC, HOST6, PEER6, PEER_MAC)
         a.sendall(b'link')
         expect(a, b'ready')
-        exercise(a, ident)
+        with uid_sender(a, match[1], ident) as check_uid:
+            exercise(a, ident, check_uid)
         a.sendall(b'end')
     finally:
         a.close()

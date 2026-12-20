@@ -118,6 +118,7 @@ For a machine without Bubblewrap or merged `/usr`, run the input checks with `/u
 | [TCP relay experiment](tests/test_1.py) | The default sandbox blocks direct IP socket creation. A local relay exchanges bytes and closes on withdrawal or expiry. The control case uses explicit host mode to reach loopback. |
 | [Standalone guard](guard/tests/test_guard.py) | Signed revisions, engine upgrades, approval checks, job launch, installation and Netlink messages. See the [build prerequisites](guard/README.md#requirements). |
 | [Test 2 · Guard ownership](tests/test_2.py) | Offline checks reject invalid controls and unexpected lab results. See the [lab guide](guard/README.md#1-test-before-installation) for the explicit ownership, traffic and boot modes. |
+| [Goal 2 · Root and grant scope](tests/GOAL2.md) | Offline signed requests and failure handling. The separate traffic lab checks the same process before and after a UID change, on reused and new UDP sockets. |
 
 [Live packet tests](ARCHITECTURE.md#acceptance-tests), signed job execution and boot recovery need a separate lab. Wayland and AArch64 also need verification on suitable systems.
 

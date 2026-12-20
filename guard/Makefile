@@ -21,6 +21,7 @@ test:
 	$(CC) -std=gnu11 -Wall -Werror -fsyntax-only tests/check_uapi.c
 	/usr/bin/python3 -IBS -m unittest discover -s tests -p 'test_*.py' -v
 	/usr/bin/python3 -IBS ../tests/test_2.py -v
+	/usr/bin/python3 -IBS ../tests/test_goal2.py -v
 
 lab:
 	/usr/bin/python3 -IBS ../tests/test_2.py --ownership
