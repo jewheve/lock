@@ -30,7 +30,7 @@ In [Test 2](tests/test_2.py), a separate root process with `CAP_NET_ADMIN` chang
 
 Independent [host settings](NETWORK-GUARD.md#planned-host-policy) for LAN, Internet and loopback are still under development.
 
-See the [roadmap](ROADMAP.md) for plans to add three sandbox isolation profiles and a guard package with installation checks.
+The [sandbox design principles](ARCHITECTURE.md#sandbox-design-principles) explain why even read access matters. The [roadmap](ROADMAP.md) covers three isolation levels, optional [JSON launch profiles](ROADMAP.md#optional-json-launch-profiles), [opt-in hardware acceleration](ROADMAP.md#hardware-acceleration) and guard installation checks.
 
 ## Try the sandbox
 

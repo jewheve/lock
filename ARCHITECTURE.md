@@ -34,6 +34,18 @@ The launcher rejects root. Before starting the program, it checks that the user 
 
 **Root workloads are outside this model.** The sandbox relies on a trusted kernel and host administrator. It offers no containment guarantee after an attacker gains host root. The guard rejects root jobs.
 
+### Sandbox design principles
+
+Minimize what each job can learn about the host as well as what it can change. Even read-only access can reveal the distribution, installed applications, fonts or local trust settings. The goal is to reduce fingerprinting and the attack surface. A shared kernel still exposes information about the host.
+
+- **Deny access by default, including reads.** For each exception, name the feature that needs it, what becomes visible and how to test that unrelated resources stay hidden.
+- **Prefer consistent defaults across hosts.** Generate a sandbox identity for programs that need a user name. Set a minimal environment and a predictable time zone. Keep host accounts, DNS settings, certificates and font configuration out of jobs that do not need them.
+- **Expose the smallest working set.** Prefer the selected executable, helpers, libraries and resources over entire system directories. A dependency scan or a request observed at runtime can suggest an exception. Only the trusted caller can authorize more access.
+- **Keep permissions independent.** Start offline with temporary storage. Selecting a file, opening a window or choosing a less restrictive isolation level must never implicitly grant network, persistent storage or hardware access.
+- **Fail closed.** If the launcher cannot enforce the requested limits, stop before execution and explain why. Keep enforcement simple enough to review and test.
+
+**Current limits.** The [launcher](sandbox) still exposes several read-only trees under `/usr`, including `/usr/share`. It generates a private `/etc` but copies the host CA bundle when available, even offline. Host networking imports IPv4 resolver addresses and GUI mode exposes `/etc/fonts` when present. The [roadmap](ROADMAP.md#reducing-host-exposure) describes how to narrow this access.
+
 ## Network threat model
 
 Assume an attacker can run code as host root (UID 0 in the initial user namespace). The owner controls a separate signing key.

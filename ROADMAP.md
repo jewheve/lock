@@ -1,6 +1,15 @@
 # Roadmap
 
-Both features are proposals. The [sandbox guide](README.md#try-the-sandbox) and [guard guide](guard/README.md) describe what works today.
+The features below are proposals. The [sandbox guide](README.md#try-the-sandbox) and [guard guide](guard/README.md) describe what works today.
+
+## Reducing host exposure
+
+Apply the [sandbox design principles](ARCHITECTURE.md#sandbox-design-principles) to the files the launcher reads from the host and the resources it exposes to the job.
+
+- Start with a minimal, generated `/etc`. Test which programs need account and name lookup files. Avoid importing host trust settings, DNS servers or font configuration by default. Keep certificate verification enabled whenever TLS is used.
+- Narrow `/usr` by inspecting dependencies before execution. Test the launcher and application together, including helpers, plugins and libraries loaded after startup. Check that unrelated binaries, distribution metadata and font inventories stay hidden.
+- Keep `/sys` hidden and review which entries in `/proc` a GUI job actually needs. Test both ordinary file access and descriptors received from the desktop.
+- Keep application data temporary by default and discard it when the job and its children exit. Let the caller choose individual files and their paths inside the sandbox. Offer separate, opt-in storage per application with a default limit of 1 GiB, adjustable by the caller. Verify that concurrent launches share the limit.
 
 ## Three sandbox isolation profiles
 
@@ -20,9 +29,39 @@ Choose the exact differences using reproducible application failures. Document w
 2. Show the additional permissions and any changes to resource limits. A crash or an error message from the application must never trigger an automatic retry.
 3. Require an explicit choice to retry with weaker isolation. Run the application in a fresh sandbox. A later launch without a selection returns to Strict.
 
-Keep [network mode](ARCHITECTURE.md#loopback-policy), GUI access and file selection independent of the profile. In every profile, keep networking offline by default, hide the caller's home directory, refuse root and check confinement before starting the application. A new job that needs a [signed network grant](ARCHITECTURE.md#how-a-grant-works) must obtain its own approval.
+Keep [network mode](ARCHITECTURE.md#loopback-policy), GUI access, file selection, persistence and [device access](#hardware-acceleration) independent of the isolation level. In every profile, keep networking offline by default, hide the caller's home directory, refuse root and check confinement before starting the application. A new job that needs a [signed network grant](ARCHITECTURE.md#how-a-grant-works) must obtain its own approval.
 
 **Acceptance tests** should cover a failed launch with no automatic fallback, a manual retry with no surviving children, and a return to Strict on the next ordinary launch. Test the shared protections and each documented exception in all three profiles.
+
+## Optional JSON launch profiles
+
+Let users write and reuse a JSON file for a common launch. A launch profile can select an isolation level and request individual options. Keep the command line usable on its own. Load a file only when the caller explicitly selects it.
+
+This illustrative profile requests a window for an offline document viewer without requesting a GPU. The launcher does not accept JSON profiles today.
+
+```json
+{
+  "version": 1,
+  "isolation": "strict",
+  "network": "offline",
+  "gui": true,
+  "devices": []
+}
+```
+
+Treat the file as data. Reject unknown versions, unknown fields, duplicate keys, invalid values and conflicting command-line options. Apply the same defaults and checks as a manual launch. Show the effective permissions before launch and use the exact settings reviewed. A profile cannot supply a signed network grant or silently authorize a device.
+
+**Acceptance tests** should compare equivalent JSON and command-line launches, reject ambiguous input before execution and verify that a later launch without a profile inherits nothing.
+
+## Hardware acceleration
+
+Keep hardware devices outside the sandbox by default, including in GUI mode. Require the caller to explicitly select each device for the job. A video editor may need GPU rendering or hardware video encoding and decoding. Running a large language model (LLM) locally may require GPU compute without a window or network access.
+
+Show which device nodes, driver interfaces and supporting files the job would gain. Prefer a [render node](https://docs.kernel.org/gpu/drm-uapi.html#render-nodes) for the selected GPU where supported. Some [compute runtimes](https://rocm.docs.amd.com/en/latest/install/docker-containers.html) also require a shared device node. Never expose all of `/dev` or `/dev/dri` to satisfy one request.
+
+Rendering, video and compute can share a driver interface. Describe the operations the driver actually permits. If the requested boundary cannot be enforced, refuse the request and explain the limitation.
+
+**Acceptance tests** should verify default denial, explicit access to one selected GPU, denial for unrelated devices and a clean return to the default on the next launch. Cover headless inference, video encoding, a missing device and a driver that cannot enforce the requested scope. Include descriptors passed by the Wayland peer in the GUI review.
 
 ## Guard installation and diagnostics
 
