@@ -1,5 +1,7 @@
 # How lock controls a job
 
+The project targets IPv4 only. The [IPv6 policy](NETWORK-GUARD.md#ipv6-policy) denies inbound and outbound IPv6 by default. All network permissions below apply only to IPv4.
+
 ## Independent tools
 
 **Decision.** Separate host policy enforcement from temporary grant requests. The [network guard](NETWORK-GUARD.md) and `sandbox` must each work independently. A live `allow-network` grant depends on the guard. The [legacy combined tool](allow-network) still shares both roles. The [standalone candidate](guard/README.md) includes a separate short-lived worker and a dedicated client command. See [validation limits](guard/VALIDATION.md).
@@ -12,7 +14,7 @@
 
 ## Loopback policy
 
-**Decision adopted, implementation pending.** Outside `sandbox`, the guard will allow host loopback (`lo`) by default for ordinary users and root alike. Inside `sandbox`, the default job will have no IP access, even to its own private loopback.
+**Decision adopted, implementation pending.** Outside `sandbox`, the guard will allow IPv4 host loopback (`lo`) by default for ordinary users and root alike. Inside `sandbox`, the default job will have no IP access, even to its own private loopback.
 
 | Sandbox policy | Private loopback | Host loopback | Internet and LAN |
 | --- | --- | --- | --- |
@@ -28,7 +30,7 @@ Keep a private network namespace for each offline job. Let [Bubblewrap configure
 
 Keep the local Unix socket pairs needed for IPC. Prevent the job from inheriting or receiving open IP sockets, since a socket creation filter cannot revoke an existing descriptor. If the launcher cannot enforce the requested isolation, it must stop before starting the program.
 
-**Current behavior differs.** The guard currently drops IP loopback traffic. The standalone sandbox shares the host network namespace and can reach local listeners when the host firewall permits it.
+**Current behavior differs.** The legacy guard drops IP loopback traffic. The standalone guard’s sample policy allows both IPv4 and IPv6 loopback. The standalone sandbox shares the host network namespace and can reach local listeners when the host firewall permits it.
 
 ## Sandbox threat model
 
@@ -156,7 +158,7 @@ Use a [disposable VM with console recovery](README.md#network-lab-procedure). Co
 | Host loopback, planned | With the default guard policy and no grants, ordinary and root jobs outside the sandbox can reach host loopback listeners. Internet and LAN traffic stays blocked. |
 | Offline sandbox, planned | The job and its children cannot create IPv4 or IPv6 TCP or UDP sockets, even with private `lo` up. No open IP socket reaches them through inheritance or descriptor passing. Local Unix socket pairs still work. |
 | Private loopback only, planned | Two processes in one job can communicate over private loopback. They cannot reach another job's listener, the host, the LAN or the Internet. |
-| Host loopback exception, planned | Host listeners on `127.0.0.1` and `::1` stay inaccessible even with Internet or LAN access. An explicit exception permits host loopback for that job alone without widening external access. Repeat with the guard on and off. |
+| Host loopback exception, planned | Host listeners on `127.0.0.1` and `::1` stay inaccessible even with Internet or LAN access. An explicit exception permits `127.0.0.1` for that job alone. `::1` remains blocked. Repeat with the guard on and off. |
 | Goal 2, planned | An unauthorized root attempt to edit or disable the guard fails. The rules remain intact, the listener sees no traffic, and a subsequent approved grant still works. Authorized recovery succeeds. |
 | Relay proposal | Replays and cross-job reuse fail. An open stream stops on withdrawal, expiry, relay failure or link change. No traffic resumes under an old grant. |
 | Boot proposal | Staging, service restarts and resume leave policy unchanged. Invalid, missing or rolled-back policy keeps networking disabled. A valid boot starts without grants. |

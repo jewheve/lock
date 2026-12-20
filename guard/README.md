@@ -13,7 +13,7 @@ The guard manages one nftables table, `inet lock_guard`, in the system network n
 | OUTPUT | Blocks new outbound Internet and LAN connections by default. Allows traffic on `lo`. |
 | INPUT | Adds no input chain. The host firewall decides whether to accept inbound SSH. OUTPUT permits tracked replies to established inbound connections. |
 | FORWARD | The example has no forwarding chain. The owner decides which forwarding rules to put in the protected table. Job grants leave forwarding unchanged. |
-| IPv6 | Allows tracked replies and loopback. Blocks new outbound connections by default. Neighbor discovery and address configuration may need explicit rules. |
+| IPv6 | Unsupported. The [project policy](../NETWORK-GUARD.md#ipv6-policy) denies inbound and outbound IPv6 by default. This build leaves input to the host firewall and still permits tracked IPv6 replies and loopback. Verify both directions at the host firewall. |
 | Temporary grants | One unprivileged account, one cgroup v2 job, one numeric IPv4 destination, one port and either TCP or UDP for 10 to 7,200 seconds. |
 | Virtual machines | A guard inside a guest covers only the guest's table. Owning a table on the host gives the guard no control over tables managed by libvirt or firewalld. |
 

@@ -2,6 +2,11 @@
 
 Experimental Linux tools for confining programs and controlling outbound connections. Start with [a sandbox self-check](#try-the-sandbox) or [a network preview](#preview-a-network-grant-without-privileges). Both run as an ordinary user and leave the host firewall unchanged.
 
+**IPv4 only.** The lock project and its tools do not support IPv6. The project’s default policy denies both inbound and outbound IPv6 traffic, including loopback. Temporary grants apply only to IPv4.
+
+> [!IMPORTANT]
+> The current standalone guard and sandbox do not fully enforce this policy. Verify that the host firewall blocks IPv6 in both directions. See [IPv6 enforcement by tool](NETWORK-GUARD.md#ipv6-policy).
+
 | Tool | Use it for | Network behavior |
 | --- | --- | --- |
 | [`sandbox`](#try-the-sandbox) | Limit access to files, processes and system calls for a program and its children. | Shares the host network, including permitted loopback services. |

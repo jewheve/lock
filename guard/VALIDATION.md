@@ -58,7 +58,7 @@ The final trial passed 49 guard tests and the C header assertions both locally a
 | A and B | Offline regression, staging, isolated native compilation and round trip | Repeat against the exact target build and its negative cases. |
 | C | Direct ownership behavior passed on the hosted VM | Retain the log and have a second reviewer reproduce it on the target. |
 | D | Worker exit, idle, reload and manager re-exec | Exercise interrupted workers and signals during admission. |
-| E | IPv4 TCP and UDP, controlled forwarding and root denial | Test SSH, IPv6 and alternate loopback and LAN policies with external capture. |
+| E | IPv4 TCP and UDP, controlled forwarding and root denial | Test IPv4 SSH and alternate IPv4 loopback and LAN policies. Verify IPv6 denial in both directions with external capture and check `::1` locally. |
 | F | Signed admission and separate packet expiry checks | Exercise simultaneous signed admissions, interrupted launch and replay on an installed system. |
 | G | Missing package, networkd dependency and signed disable | Verify the boot chain, external signer, offline recovery, anti-rollback state and mandatory controls on privileged processes. |
 | H | Hosted Linux VMs and a Debian guest | Validate actual VM and firewall managers on a physical test host. Record separate SELinux and AppArmor results. |

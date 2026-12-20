@@ -4,6 +4,18 @@ The guard controls which network connections the host permits by default. It cov
 
 **Standalone review build.** The [new guard](guard/README.md) has its own signed installation flow and a narrow job client, `lock-guard run`. The [combined executable](allow-network) remains a separate lab. Review the [open release gates](guard/ACCEPTANCE.md) before testing either implementation.
 
+## IPv6 policy
+
+The project and all its tools are designed for IPv4 only. The default policy denies inbound and outbound IPv6 traffic, including replies and loopback (`::1`). Internet, LAN and loopback permissions apply only to IPv4. No job grant authorizes IPv6.
+
+| Tool | Current enforcement |
+| --- | --- |
+| `allow-network` | The active legacy guard drops IPv6 input and output. Its exceptions match only IPv4. |
+| `lock-guard` | The [engine](guard/engine.nft) leaves input to the host firewall and accepts tracked replies for both address families. The [sample policy](guard/guard.nft) also permits IPv6 loopback. |
+| `sandbox` | Shares the host network and relies on host filtering for IPv6. |
+
+With the standalone guard or sandbox, verify that the host firewall enforces the IPv6 policy in both directions.
+
 ## Responsibilities after the split
 
 | Component | Responsibility | Dependency |
@@ -16,7 +28,7 @@ If the guard is inactive or its state cannot be verified, the client must explai
 
 ## Planned host policy
 
-The owner can choose the default for Internet, LAN and host loopback independently. Each choice applies to ordinary users and root alike. Changing one leaves the other two unchanged.
+For IPv4, the owner can choose the default for Internet, LAN and host loopback independently. Each choice applies to ordinary users and root alike. Changing one leaves the other two unchanged.
 
 | Traffic | Default | Scope |
 | --- | --- | --- |
@@ -32,7 +44,7 @@ The [sandbox loopback policy](ARCHITECTURE.md#loopback-policy) is separate. A ho
 
 ### Host connections and replies
 
-The standalone guard will enforce the host defaults in `OUTPUT` and leave `INPUT` to the existing firewall. If that firewall admits an SSH connection to the host, the guard must allow tracked replies to the client. An SSH connection initiated by the host still follows the destination policy.
+For IPv4, the standalone guard will enforce the host defaults in `OUTPUT` and leave `INPUT` to the existing firewall. If that firewall admits an SSH connection to the host, the guard must allow tracked replies to the client. An SSH connection initiated by the host still follows the destination policy.
 
 Use [connection tracking direction](https://manpages.debian.org/trixie/nftables/nftables.8.en.html#CONNTRACK_EXPRESSIONS) to distinguish replies from host-initiated traffic. A blanket exception for established connections would let a host-initiated flow outlive its grant. Check the grant on every outgoing packet that depends on it.
 
@@ -42,7 +54,8 @@ The owner selects the `FORWARD` policy. Table ownership covers the forwarding ch
 
 **Acceptance tests for the standalone guard**
 
-- Verify that inbound SSH works for a new session and one tracked before activation. When a separate outbound grant expires, its traffic must stop while SSH continues.
+- Verify that IPv6 traffic is blocked in both directions before, during and after an IPv4 grant. Check `::1` separately.
+- Verify that inbound SSH over IPv4 works for a new session and one tracked before activation. When a separate outbound grant expires, its traffic must stop while SSH continues.
 - Configure one allowed and one denied forwarding path. Verify that both keep their behavior through activation, grant issuance and expiry.
 - Verify that unauthorized changes to `FORWARD` fail even as root and that an owner-approved change succeeds.
 

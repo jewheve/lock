@@ -9,8 +9,8 @@ table inet lock_guard {
         # ip daddr 192.168.50.0/24 accept
         # ip daddr 192.168.50.20 tcp dport 631 accept
 
-        # For IPv6 neighbors on a trusted LAN, decide explicitly whether to allow ND.
-        # ip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept
+        # IPv6 is unsupported. The loopback rule above matches both families.
+        # Verify that the host firewall blocks inbound and outbound IPv6.
     }
 
     # If you own a FORWARD policy, put the existing rules here as a native
