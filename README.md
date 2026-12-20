@@ -65,15 +65,18 @@ The launcher stops if namespace setup fails. GUI applications can still exchange
 
 ### Share selected files
 
-`--file FILE` places a read-only copy at `/in/BASENAME`. Use `--file-as FILE DEST` to choose a name or arrange related files under `/in/` without sharing their parent directories. For example, two files with the same name can appear side by side.
+`--file FILE` places a read-only copy at `/in/BASENAME`. Use `--file-as FILE DEST` to choose an absolute path inside the sandbox. The launcher creates missing parent directories only inside the sandbox. The copy stays read-only even in a writable directory such as `/tmp` or `/home/box`.
 
 ```sh
-./sandbox --file-as "first/report.txt" /in/old/report.txt \
-          --file-as "second/report.txt" /in/new/report.txt \
-          diff /in/old/report.txt /in/new/report.txt
+./sandbox --file-as "first/report.txt" /work/old/report.txt \
+          --file-as "second/report.txt" /work/new/report.txt \
+          diff /work/old/report.txt /work/new/report.txt
 ```
 
-- Destination components can contain Unicode letters, numbers, combining marks, spaces and `_.-()`. Start each with a letter, number or underscore. Avoid trailing spaces. Each component is limited to 128 characters and 255 bytes. Duplicate paths and file/directory conflicts are rejected.
+An application may automatically load a file placed at a configuration path such as `/home/box/.config/app/settings`. Choose such a destination only when you intend the application to use those settings.
+
+- The launcher reserves `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/dev`, `/proc`, `/sys`, `/run`, `/var/run`, `/var/tmp` and the selected `--bundle` tree. A file cannot replace an existing sandbox directory, another input or its parent directory.
+- Destination components can contain Unicode letters, numbers, combining marks, spaces and `_.-()`. Start each with a letter, number or underscore, optionally preceded by a single dot. Use `--file-as` for hidden files. Empty components, `.`, `..` and trailing spaces are rejected. Each component is limited to 128 characters and 255 bytes.
 - Both options share a limit of eight regular files. Paths to source files must contain no symlinks. Each snapshot is limited to 16 MiB. The 32 MiB total includes any `--exec-file` snapshot, which keeps its original simple ASCII basename.
 - A copy protects the original from writes. The program can read all the contents, including embedded metadata. A new name inside the sandbox does not hide the source path from the caller's command line or a signed launch request.
 

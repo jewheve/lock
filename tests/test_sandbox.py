@@ -59,9 +59,12 @@ class SnapshotTests(unittest.TestCase):
     def test_snapshot_name_and_size_limits(self):
         box = runpy.run_path(str(SANDBOX))
         with tempfile.TemporaryDirectory() as tmp:
-            for name in ('.hidden', '-option', 'a' * 129):
-                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'invalid /in/ name'):
+            for name in ('-option', 'a' * 129):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'invalid destination'):
                     box['input_layout']([box['default_input'](str(Path(tmp) / name))])
+            hidden = launch('--file', Path(tmp) / '.hidden', 'true')
+            self.assertEqual(hidden.returncode, 2)
+            self.assertIn(b'use --file-as', hidden.stderr)
             path = Path(tmp) / 'oversized'
             with path.open('wb') as f:
                 f.truncate(16 * 1024 * 1024 + 1)
@@ -84,6 +87,21 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'aggregate input'):
                 snapshot(str(SANDBOX), remaining=1)
             reader.assert_not_called()
+
+    def test_destination_boundaries(self):
+        layout = runpy.run_path(str(SANDBOX))['input_layout']
+        for dest in ('/work/src/main.c', '/data/model.bin', '/input/x', '/file', '/tmp/a',
+                     '/home/box/.config/app/settings', '/home/box/.env', '/var/data/x',
+                     '/etc2/x', '/usr-data/x', '/opt/vendor/app2/x'):
+            with self.subTest(dest=dest):
+                self.assertEqual(layout([('src', dest)], bundle='/opt/vendor/app'),
+                                 [('src', dest, False)])
+        for dest in ('/usr/bin/tool', '/bin/tool', '/sbin/x', '/lib/x', '/lib64/x',
+                     '/etc/hosts', '/sys/x', '/dev/null', '/proc/x', '/run/user/wayland-0',
+                     '/var/tmp/a', '/var/run/x', '/in', '/home', '/home/box', '/tmp', '/var',
+                     '/opt', '/opt/vendor', '/opt/vendor/app', '/opt/vendor/app/config'):
+            with self.subTest(dest=dest), self.assertRaisesRegex(ValueError, 'reserved'):
+                layout([('src', dest)], bundle='/opt/vendor/app')
 
 
 class SandboxTests(unittest.TestCase):
@@ -295,16 +313,41 @@ with socket.socket() as server:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, b'onetwo')
 
+    def test_custom_destinations_are_private_read_only_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'original'
+            source.write_bytes(b'one')
+            private = Path(tmp) / 'new' / 'copy'
+            destinations = ['/work/docs/report', '/home/box/.config/app/settings',
+                            '/tmp/تقرير.txt', str(private)]
+            options = [arg for dest in destinations for arg in ('--file-as', source, dest)]
+            result = launch(*options, 'sh', '-ec', '''
+                test ! -e "$1"
+                shift
+                for path do
+                    test ! -w "$path"
+                    test "$(stat -c %a "$path")" = 400
+                    cat "$path"
+                done
+                test ! -e /in/original
+            ''', 'sh', source, *destinations)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b'one' * len(destinations))
+            self.assertFalse(private.parent.exists())
+            self.assertEqual(source.read_bytes(), b'one')
+
     def test_invalid_input_paths_stop_before_exec(self):
-        for dst in ('report', '/etc/passwd', '/input/x', '/in', '/in/', '/in//x',
-                    '/in/./x', '/in/../x', '/in/doc/..', '/in/doc/.hidden', '/in/-option',
+        for dst in ('report', '/', '//etc/passwd', '/etc/passwd', '/in', '/work/', '/work//x',
+                    '/in/./x', '/work/../etc/x', '/home/box/..', '/in/-option',
                     '/in/name ', '/in/a\nb', '/in/a\u202eb', '/in/' + 'ع' * 128):
             with self.subTest(dst=dst):
-                self.assert_refused(b'/in/', '--file-as', SANDBOX, dst, 'true')
+                self.assert_refused(b'destination', '--file-as', 'missing', dst, 'true')
+        self.assert_refused(b'reserved', '--bundle', '/opt/vendor/app', '--file-as',
+                            'missing', '/opt/vendor/app/data', 'true')
         for first, second in (('doc', 'doc'), ('doc', 'doc/a'), ('doc/a', 'doc')):
             with self.subTest(first=first, second=second):
-                self.assert_refused(b'duplicate input name', '--file-as', 'missing', '/in/'+first,
-                                    '--file-as', SANDBOX, '/in/'+second, 'true')
+                self.assert_refused(b'duplicate input name', '--file-as', 'missing', '/work/'+first,
+                                    '--file-as', SANDBOX, '/work/'+second, 'true')
         self.assert_refused(b'duplicate input name', '--file-as', SANDBOX, '/in/sandbox',
                             '--exec-file', SANDBOX)
         self.assert_refused(b'maximum 8', *(['--file', SANDBOX] * 8),

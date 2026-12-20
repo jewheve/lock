@@ -30,7 +30,7 @@ ENV = dict(PATH='/usr/bin:/usr/sbin', LANG='C.UTF-8', HOME='/home/box',
 EXAMPLES = """Offline by default. Host mode shares the host's IPv4 network, including loopback.
   sandbox --check
   sandbox --file ./notes.txt wc -l /in/notes.txt
-  sandbox --file-as "my notes.txt" /in/docs/notes.txt wc -l /in/docs/notes.txt
+  sandbox --file-as "my notes.txt" /work/docs/notes.txt wc -l /work/docs/notes.txt
   sandbox --exec-file ./my-tool --version
   sandbox --network host allow-network --ip 10.0.0.20 --port 22 -- ssh -T user@10.0.0.20 id
   sandbox --gui chromium --ozone-platform=wayland
@@ -241,21 +241,36 @@ def stamp(st):
     return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
 
 def default_input(path):
-    return path, '/in/' + os.path.basename(path)
+    name = os.path.basename(path)
+    if name.startswith('.'):
+        raise argparse.ArgumentTypeError('use --file-as to select a destination for a hidden file')
+    return path, '/in/' + name
 
-def check_destination(dest):
-    # Validate the exact spelling that Bubblewrap will see. Never normalize
-    # away a dot component or let a data file replace a system path.
-    check(dest.startswith('/in/') and len(os.fsencode(dest)) < 4096,
-          'expected a destination below /in/')
-    for part in dest[4:].split('/'):
+def paths_overlap(a, b):
+    return a == b or a.startswith(b + '/') or b.startswith(a + '/')
+
+def check_destination(dest, bundle=None):
+    # Check the literal sandbox path. Resolving it on the host would use
+    # unrelated directories and symlinks.
+    check(dest.startswith('/') and len(os.fsencode(dest)) < 4096,
+          'expected an absolute sandbox destination')
+    for part in dest[1:].split('/'):
+        first = part.removeprefix('.')[:1]
         check(0 < len(part) <= 128 and len(os.fsencode(part)) <= 255
-              and (part[0].isalnum() or part[0] == '_') and not part.endswith(' ')
+              and (first.isalnum() or first == '_') and not part.endswith(' ')
               and all(ch.isalnum() or ch in '_.- ()' or unicodedata.category(ch).startswith('M')
                       for ch in part),
-              'invalid /in/ name: use letters, numbers, marks, spaces and _.-()')
+              'invalid destination component: use letters, numbers, marks, spaces and _.-()')
+    # Reserve system mounts, bootstrap files, runtime sockets and aliases
+    # created by construct(). Private directories can contain inputs.
+    reserved = ('/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/dev', '/proc',
+                '/sys', '/run', '/var/run', '/var/tmp')
+    check(dest not in ('/in', '/home', ENV['HOME'], '/tmp', '/var')
+          and not any(paths_overlap(dest, root) for root in reserved)
+          and (bundle is None or not paths_overlap(dest, bundle)),
+          'reserved sandbox destination')
 
-def input_layout(files, program=None):
+def input_layout(files, program=None, bundle=None):
     # Reject conflicting destinations before opening any input.
     check(len(files) <= 8, 'maximum 8 input files')
     layout = []
@@ -264,10 +279,9 @@ def input_layout(files, program=None):
               'use a plain ASCII executable filename without a leading dot or dash')
         layout.append((*default_input(program), True))
     for path,dest in files:
-        check_destination(dest)
+        check_destination(dest, bundle)
         for _,previous,_ in layout:
-            check(dest != previous and not dest.startswith(previous+'/')
-                  and not previous.startswith(dest+'/'),
+            check(not paths_overlap(dest, previous),
                   'duplicate input name or file/directory conflict')
         layout.append((path,dest,False))
     return layout
@@ -341,7 +355,7 @@ def construct(command, files, gui, bundle, exec_file, fds, network):
     st = os.stat(BWRAP)
     check(st.st_uid==os.stat('/usr/bin').st_uid and not st.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022),
           'require a non-setuid, non-group/world-writable system bwrap')
-    inputs = input_layout(files, command[0] if exec_file else None)
+    inputs = input_layout(files, command[0] if exec_file else None, bundle)
     a = [BWRAP,'--unshare-user','--unshare-ipc','--unshare-pid',
          '--unshare-uts','--unshare-cgroup','--disable-userns','--assert-userns-disabled',
          '--cap-drop','ALL','--new-session','--die-with-parent','--hostname','box',
@@ -608,7 +622,7 @@ def main():
     parser.add_argument('--file',action='append',default=[],type=default_input,
                         help='snapshot a file at /in/BASENAME')
     parser.add_argument('--file-as',dest='file',action='append',nargs=2,metavar=('FILE','DEST'),
-                        help='snapshot a file at a chosen path below /in/')
+                        help='snapshot a file at an absolute path inside the sandbox')
     parser.add_argument('--exec-file',action='store_true',help='execute an explicit local snapshot in /in')
     parser.add_argument('--bundle',help='read-only vendor directory under /opt')
     parser.add_argument('--seconds',type=int,default=120)
