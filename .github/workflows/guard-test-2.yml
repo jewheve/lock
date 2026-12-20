@@ -1,7 +1,8 @@
 name: Guard Test 2
+# Run privileged labs only on branch pushes that change the guard or its tests.
 on:
   push:
-    branches: ['experimental/guard']
+    branches: ['**']
     paths:
       - 'guard/**'
       - 'tests/test_2.py'
@@ -11,6 +12,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: guard-test-2-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   isolated-labs:
