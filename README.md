@@ -2,7 +2,7 @@
 
 **lock lets you control which files and network destinations a Linux program can access.** The sandbox starts offline. Share a read-only copy of a document without exposing your home directory. If a job needs network access, the guard can approve a signed request for temporary IPv4 access.
 
-**lock complements virtual machines (VMs) without replacing them.** You can run it inside a Linux VM or directly on Linux without one.
+**lock is not a virtual machine (VM) or a replacement for one.** It works alongside VMs and complements their isolation by restricting individual programs. You can also run lock directly on Linux without a VM.
 
 | Tool | What it does |
 | --- | --- |
