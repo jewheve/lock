@@ -444,4 +444,4 @@ def wait_for_gate(payload):
     need(executable_hash(Path(argv[0])) == job['executable'], 'binary changed')
     user = pwd.getpwuid(job['uid'])
     os.chdir(user.pw_dir)
-    os.execve(argv[0], argv, dict(ENV, HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name))
+    os.execve(argv[0], argv, dict(p.ENV, HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name))

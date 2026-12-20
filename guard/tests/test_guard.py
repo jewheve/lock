@@ -47,6 +47,45 @@ def job():
                 ip='192.0.2.1', port=443, proto='tcp', seconds=60, issued=int(time.time()))
 
 
+class LaunchGate(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory(dir=BASE))
+        self.enterContext(patch.object(r, 'READY', Path(folder)))
+        self.job = job()
+        self.payload = p.b64(p.pack(self.job))
+        for name in ('getuid', 'geteuid', 'getgid', 'getegid'):
+            self.enterContext(patch.object(os, name, return_value=1001))
+        user = Mock(pw_dir='/home/alice', pw_name='alice')
+        self.enterContext(patch.object(r.pwd, 'getpwuid', return_value=user))
+        self.cg = self.enterContext(patch.object(Path, 'read_text',
+            return_value='0::/system.slice/' + TAG + '.service\n'))
+        self.digest = self.enterContext(patch.object(r, 'executable_hash',
+            return_value=self.job['executable']))
+        self.chdir = self.enterContext(patch.object(os, 'chdir'))
+        self.execute = self.enterContext(patch.object(os, 'execve'))
+        (r.READY / TAG).touch()
+
+    def test_approved_exec_uses_only_job_environment(self):
+        with patch.dict(os.environ, LOCK_TEST_SECRET='caller-only'):
+            r.wait_for_gate(self.payload)
+        self.digest.assert_called_once_with(Path('/usr/bin/true'))
+        self.chdir.assert_called_once_with('/home/alice')
+        self.execute.assert_called_once_with('/usr/bin/true', self.job['argv'],
+            dict(p.ENV, HOME='/home/alice', USER='alice', LOGNAME='alice'))
+        self.assertEqual(p.ENV['HOME'], '/')
+
+    def test_wrong_group_or_changed_binary_never_executes(self):
+        self.cg.return_value = '0::/system.slice/other.service\n'
+        with self.assertRaisesRegex(ValueError, 'wrong job cgroup'):
+            r.wait_for_gate(self.payload)
+        self.digest.assert_not_called()
+        self.cg.return_value = '0::/system.slice/' + TAG + '.service\n'
+        self.digest.return_value = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'binary changed'):
+            r.wait_for_gate(self.payload)
+        self.execute.assert_not_called()
+
+
 class Scope(unittest.TestCase):
     def test_unit_contract(self):
         def unit(name):
