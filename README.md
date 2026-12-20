@@ -1,25 +1,23 @@
 # lock
 
-**[Test 2](tests/test_2.py)** exercises the [standalone network guard](guard/README.md). On a disposable VM, a second UID 0 process with effective `CAP_NET_ADMIN` could change the control table. The owned table rejected the same six operations. [Results and limits](guard/VALIDATION.md) · [Test workflow](.github/workflows/guard-test-2.yml) · [Release gates](guard/ACCEPTANCE.md)
+Experimental Linux tools for confining programs and controlling outbound connections. Start with [a sandbox self-check](#try-the-sandbox) or [a network preview](#preview-a-network-grant-without-privileges). Both run as an ordinary user and leave the host firewall unchanged.
 
-Those results apply to direct table changes while the owner socket stays protected. The legacy lab below has a different security model. Keep the labs separate.
-
-The following instructions cover the two original experimental commands. Use `sandbox` to confine a program and `allow-network` to manage host network restrictions and temporary job grants. The [planned split](ARCHITECTURE.md#independent-tools) gives the guard and the grant client separate roles.
-
-| Tool | What it does | What to watch for |
+| Tool | Use it for | Network behavior |
 | --- | --- | --- |
-| [`sandbox`](#try-the-sandbox) | Confines a program and its children under an ordinary user account. It limits access to files, other processes and system calls. | It shares the host IP network. Programs can still reach services allowed by the host firewall, including loopback. |
-| [Network guard](NETWORK-GUARD.md) | Enforces a default-deny IP policy across the host network namespace, including jobs outside `sandbox`. | The combined lab trusts host administrators. The [standalone build](guard/README.md) has separate tests. |
-| [`allow-network`](#preview-a-network-grant-without-privileges) | Requests temporary IPv4 access for one systemd job. | A live grant requires an active guard. The job keeps the account's usual file access unless you add `sandbox`. |
-| `allow-network … sandbox …` | Runs the sandbox inside the approved job. | The program can send anything it can read to a permitted destination. |
+| [`sandbox`](#try-the-sandbox) | Limit access to files, processes and system calls for a program and its children. | Shares the host network, including permitted loopback services. |
+| [`lock-guard`](guard/README.md) | Stage a signed host policy and grant one job temporary access to an IPv4 address, port and protocol. | The supplied policy allows loopback and tracked inbound replies. It blocks other outbound connections by default. |
+| [`allow-network`](#preview-a-network-grant-without-privileges) | Preview rules or try the original combined guard and grant client. | The active legacy guard blocks IP loopback, inbound SSH and forwarding. It trusts host administrators. |
 
-**The network guard still trusts host administrators.** Root can remove its rules. The [guard threat model](NETWORK-GUARD.md#threat-model) targets direct tampering first. Preventing every deliberate bypass by host root remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
+> [!WARNING]
+> Keep the two network labs separate. Use a disposable VM with console access and a tested snapshot for live changes. Follow the [standalone guard guide](guard/README.md) for `lock-guard` or the [legacy procedure](#network-lab-procedure) for `allow-network`.
 
-**Planned [host policy](NETWORK-GUARD.md#planned-host-policy).** Internet, LAN and host loopback will have independent settings. The default will block Internet and LAN access and allow host loopback. [Sandboxed jobs](ARCHITECTURE.md#loopback-policy) will start with no IP access, including private loopback. Host loopback will require separate permission even with Internet or LAN access.
+A grant leaves the program's file access unchanged. You can run `allow-network … sandbox …` in the legacy lab to combine restrictions. A program can send anything it can read to a permitted destination.
 
-**In the legacy lab**, the active guard blocks IP loopback and the standalone sandbox shares the host network.
+## What the tests establish
 
-Both tools rely on the local kernel. Inside a VM their controls apply to the guest. If you cannot trust the guest, enforce network restrictions outside it as well.
+In [Test 2](tests/test_2.py), a separate root process with `CAP_NET_ADMIN` changed a control table. The standalone guard's owned table rejected the same six operations. This result depends on protecting the owner socket, boot chain and service manager. Inside a VM the guard controls only the guest. See the [results and limits](guard/VALIDATION.md), [test workflow](.github/workflows/guard-test-2.yml) and [release gates](guard/ACCEPTANCE.md).
+
+The [planned host settings](NETWORK-GUARD.md#planned-host-policy) and [offline sandbox default](ARCHITECTURE.md#loopback-policy) are still under development. Protection against a fully privileged host administrator remains a [research goal](ARCHITECTURE.md#research-leads-for-goal-1).
 
 ## Try the sandbox
 
@@ -109,17 +107,21 @@ After interruption, wait for the service to exit. Use `doas /usr/local/bin/allow
 
 ## Verification
 
-Run the suite as an ordinary user **before** activating the guard. The relay experiment needs working loopback and Bubblewrap with `--add-seccomp-fd`. No external connection, live firewall changes or running systemd manager are required.
+Run the following checks as an ordinary user **before** activating a guard. The relay experiment needs working loopback and Bubblewrap with `--add-seccomp-fd`. No external connection, live firewall changes or running systemd manager are required.
 
 ```sh
 /usr/bin/python3 -IBS -m unittest discover -s tests -v
+make -C guard test
 ```
+
+For a machine without Bubblewrap or merged `/usr`, run the input checks with `/usr/bin/python3 -IBS -m unittest discover -s tests -p test_sandbox.py -k SnapshotTests -v`. These checks exercise file copying and input limits. Full sandbox verification still requires a supported Linux host.
 
 | Tests | What they exercise |
 | --- | --- |
 | [Sandbox](tests/test_sandbox.py) | Real CLI launches, filter selection, resource limits, snapshots, terminal output and timeouts. |
 | [Network guard](tests/test_network.py) | Real previews and temporary Ed25519 signatures. Simulated firewall and service interactions cover rule checks, cgroup replacement, launch ordering and interrupted transactions. |
 | [TCP relay experiment](tests/test_1.py) | A test-only filter blocks direct IP socket creation. A local relay exchanges bytes and closes on withdrawal or expiry. The control case uses the stock sandbox to reach loopback. |
+| [Standalone guard](guard/tests/test_guard.py) | Signed revisions, engine upgrades, approval checks, job launch, installation and Netlink messages. See the [build prerequisites](guard/README.md#requirements). |
 | [Test 2 · Guard ownership](tests/test_2.py) | Offline checks reject invalid controls and unexpected lab results. See the [lab guide](guard/README.md#1-test-before-installation) for the explicit ownership, traffic and boot modes. |
 
 [Live packet tests](ARCHITECTURE.md#acceptance-tests), service teardown and trial rollback need a separate lab. Hardware tokens, Wayland and AArch64 also need verification on suitable systems.
