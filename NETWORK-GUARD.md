@@ -2,7 +2,7 @@
 
 The guard controls which network connections the host permits by default. It covers background services, ordinary applications and programs running as root, including those launched outside `sandbox`. For example, a workstation can keep Internet access blocked all day while allowing one approved job to connect for 20 seconds.
 
-**The split is planned.** The [current executable](allow-network) still contains both firewall administration and job requests. The design of the standalone guard and its activation procedure remain open.
+**Standalone review build.** The [new guard](guard/README.md) has its own signed installation flow and a narrow job client, `lock-guard run`. The [combined executable](allow-network) remains a separate lab. Review the [open release gates](guard/ACCEPTANCE.md) before testing either implementation.
 
 ## Responsibilities after the split
 
@@ -38,7 +38,7 @@ Use [connection tracking direction](https://manpages.debian.org/trixie/nftables/
 
 ### Forwarding policy
 
-**Decision adopted, implementation pending.** The owner sets the `FORWARD` policy and rules. The guard preserves them as configured and rejects attempts to change, flush or disable them without the owner's approval, even from root. Host job grants never change forwarding.
+**Decision adopted, live verification pending.** The owner sets the `FORWARD` policy and rules. The standalone candidate covers only the forwarding chain the owner explicitly puts in its dedicated table. Other tables remain outside this guarantee. The guard preserves them as configured and rejects attempts to change, flush or disable them without the owner's approval, even from root. Host job grants never change forwarding.
 
 **Acceptance tests for the standalone guard**
 
@@ -61,6 +61,8 @@ Under Goal 2, a reachable local proxy with its own grant may still forward traff
 Neither goal prevents a compromised job from sending sensitive data to an approved destination. File access, message contents and non-IP communication such as Unix sockets are outside the guard's scope. See the [attack scenarios](ARCHITECTURE.md#network-threat-model) and [research notes](ARCHITECTURE.md#research-leads-for-goal-1).
 
 ## What the experimental guard does today
+
+This section describes the legacy combined lab. The [standalone build](guard/README.md) has a distinct boot procedure and a more limited grant interface.
 
 **It trusts host administrators.** Root has no automatic exemption from the packet rules, but an administrator can remove them. The implementation also relies on the local kernel, systemd and routing. Enforcement covers the network namespace of PID 1. Inside a VM it applies to the guest.
 

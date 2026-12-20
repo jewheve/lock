@@ -1,11 +1,13 @@
 # lock
 
-Two experimental Linux commands ship today. Use `sandbox` to confine a program and `allow-network` to manage host network restrictions and temporary job grants. The [planned split](ARCHITECTURE.md#independent-tools) gives the guard and the grant client separate roles.
+The [standalone network guard](guard/README.md) is a separate local-lab candidate. Read the [test results](guard/VALIDATION.md) and [release gates](guard/ACCEPTANCE.md) before installing it. Keep it separate from the legacy lab.
+
+The following instructions cover the two original experimental commands. Use `sandbox` to confine a program and `allow-network` to manage host network restrictions and temporary job grants. The [planned split](ARCHITECTURE.md#independent-tools) gives the guard and the grant client separate roles.
 
 | Tool | What it does | What to watch for |
 | --- | --- | --- |
 | [`sandbox`](#try-the-sandbox) | Confines a program and its children under an ordinary user account. It limits access to files, other processes and system calls. | It shares the host IP network. Programs can still reach services allowed by the host firewall, including loopback. |
-| [Network guard](NETWORK-GUARD.md) | Enforces a default-deny IP policy across the host network namespace, including jobs outside `sandbox`. | Currently part of `allow-network`. The standalone guard is planned. |
+| [Network guard](NETWORK-GUARD.md) | Enforces a default-deny IP policy across the host network namespace, including jobs outside `sandbox`. | The combined lab remains available. The separate [guard](guard/README.md) still needs live verification. |
 | [`allow-network`](#preview-a-network-grant-without-privileges) | Requests temporary IPv4 access for one systemd job. | A live grant requires an active guard. The job keeps the account's usual file access unless you add `sandbox`. |
 | `allow-network … sandbox …` | Runs the sandbox inside the approved job. | The program can send anything it can read to a permitted destination. |
 
@@ -71,7 +73,7 @@ The first command prints the default policy. The second adds a 20-second grant f
 
 ## Network lab procedure
 
-This lab applies to the current combined `allow-network` executable. The standalone guard's activation procedure is undecided.
+This lab applies to the current combined `allow-network` executable. For the standalone candidate follow [its own guide](guard/README.md).
 
 **Use a disposable VM with a local Linux virtual console and a tested snapshot.** By default the guard blocks SSH, DHCP, IP loopback, IPv6 and forwarded IP traffic. It can disconnect existing sessions. Keep it off remote machines and virtualization hosts. The trial timer can fail.
 

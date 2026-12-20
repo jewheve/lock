@@ -1,0 +1,159 @@
+#!/usr/bin/python3 -IS
+"""lock-guard review build. See README.md before running on a host."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import policy as p
+import runtime as r
+from nf import need
+
+
+def ask(text):
+    with open('/dev/tty', 'w', encoding='ascii') as out:
+        print(text, end='', file=out, flush=True)
+    with open('/dev/tty', encoding='ascii') as inp:
+        return inp.readline(32768).strip()
+
+
+def output(doc):
+    print(json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True), flush=True)
+
+
+def file(path):
+    with path.open('rb') as fh:
+        data = fh.read(p.MAX + 1)
+    need(len(data) <= p.MAX, 'input too large')
+    return data
+
+
+def policy_sign(a):
+    need(os.geteuid() != 0, 'sign on a trusted device as an ordinary user')
+    message = dict(domain=p.POLICY, host=a.host, revision=a.revision, previous=a.previous,
+                   action='disable' if a.disable else 'apply',
+                   rules='' if a.disable else file(a.rules).decode('ascii'),
+                   engine=p.sha(p.ENGINE.read_bytes()), grant_key=p.keyline(file(a.grants).decode()))
+    p.check_policy(message)
+    output({k: v for k, v in message.items() if k != 'rules'})
+    if not a.disable:
+        print('Owner rules\n' + message['rules'] + '\nFixed engine\n' + p.ENGINE.read_text(), flush=True)
+    verb = 'DISABLE' if a.disable else 'SIGN'
+    need(ask('Check target, role and complete policy. Type ' + verb + ' > ') == verb, 'cancelled')
+    envelope = p.sign(message, a.key, p.POLICY)
+    with a.out.open('xb') as dest:
+        dest.write(p.pack(envelope))
+    print('Policy digest', p.sha(p.pack(message)))
+
+
+def job_sign(a):
+    need(os.geteuid() != 0, 'use a trusted signer')
+    job = p.check_job(p.parse(p.decode(ask('Paste job challenge > '))))
+    need(job['host'] == a.host and job['policy'] == a.policy, 'host or approved policy mismatch')
+    output(job)
+    need(ask('Review command, identity, endpoint and duration. Type GRANT > ') == 'GRANT', 'cancelled')
+    p.check_job(job)
+    sig = p.sign(job, a.key, p.JOB)
+    p.check_job(job)
+    print(sig['signature'])
+
+
+def cli(argv):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    def command(name, help_text):
+        return sub.add_parser(name, help=help_text, allow_abbrev=False)
+
+    enroll = command('enroll', 'pin an owner public key and generate a machine ID once')
+    enroll.add_argument('public', type=Path)
+    command('identity', 'show enrollment and the next boot revision')
+    sign = command('sign', 'approve a complete persistent change on a trusted signer')
+    sign.add_argument('--host', required=True)
+    sign.add_argument('--revision', type=int, required=True)
+    sign.add_argument('--previous', default=p.ZERO)
+    sign.add_argument('--grants', required=True, type=Path)
+    sign.add_argument('--key', required=True, type=Path)
+    sign.add_argument('--out', required=True, type=Path)
+    group = sign.add_mutually_exclusive_group(required=True)
+    group.add_argument('--rules', type=Path)
+    group.add_argument('--disable', action='store_true')
+    for name in ('check', 'stage'):
+        item = command(name, 'verify a successor' + (' and stage for next boot' if name == 'stage' else ' without installing'))
+        item.add_argument('package', type=Path)
+    command('status', 'verify current owner, socket and rules through a fresh worker')
+    approve = command('approve', 'sign one grant on the trusted signer')
+    approve.add_argument('--host', required=True)
+    approve.add_argument('--policy', required=True)
+    approve.add_argument('--key', type=Path, required=True)
+    run = command('run', 'request one signed non-root job for an exact IP and port')
+    run.add_argument('--user', required=True)
+    run.add_argument('--ip', required=True)
+    run.add_argument('--port', type=int, required=True)
+    run.add_argument('--proto', choices=['tcp', 'udp'], default='tcp')
+    run.add_argument('--seconds', type=int, required=True)
+    run.add_argument('argv', nargs=argparse.REMAINDER)
+    a = parser.parse_args(argv)
+    if a.command == 'sign':
+        return policy_sign(a)
+    if a.command == 'approve':
+        return job_sign(a)
+    r.prepare()
+    if a.command == 'enroll':
+        output(r.enroll(file(a.public).decode()))
+    elif a.command == 'identity':
+        host, owner = r.identity()
+        info = {'host': host, 'owner': owner}
+        pending = r.committed()
+        if pending:
+            msg = pending['message']
+            info.update(revision=msg['revision'], digest=p.sha(p.pack(msg)), action=msg['action'])
+        output(info)
+    elif a.command in ('check', 'stage'):
+        output(r.stage(file(a.package), a.command == 'stage'))
+    elif a.command == 'status':
+        output(r.submit('status'))
+    elif a.command == 'run':
+        return r.run_job(a)
+
+
+def main(argv):
+    if argv == ['_compile']:
+        data = sys.stdin.buffer.read(65537).decode('ascii')
+        parent = os.stat('/proc/self/ns/net').st_ino
+        os.unshare(os.CLONE_NEWNET)
+        rows = p.compile_native(data, parent)
+        # Round-trip the projected host transaction in the private namespace.
+        p.nft(['delete', 'table', 'inet', 'lock_guard'])
+        p.nft(['-f', '-'], p.installation(data))
+        import nf
+        import socket
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, nf.NF) as sock:
+            sock.bind((0, 0))
+            transport = nf.Netfilter(sock)
+            table = transport.info()
+            need(table and table.flags == nf.PERSIST and not table.owner, 'persist probe failed')
+            transport.adopt(table.handle)
+            need(r.live_rows(empty=True) == rows, 'round-trip altered policy')
+        sys.stdout.buffer.write(p.pack(rows))
+    elif argv == ['_worker']:
+        r.prepare(worker_process=True)
+        r.worker()
+    elif argv == ['_start']:
+        r.prepare()
+        output(r.start())
+    elif len(argv) == 2 and argv[0] == '_wait':
+        r.wait_for_gate(argv[1])
+    else:
+        return cli(argv)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError, OverflowError) as exc:
+        print('lock-guard refused', repr(str(exc))[:1500], file=sys.stderr)
+        sys.exit(1)
