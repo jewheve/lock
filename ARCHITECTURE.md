@@ -28,7 +28,7 @@ A filter on socket creation cannot revoke an existing descriptor. The CLI closes
 
 Assume an attacker controls a program running as an ordinary user and any children it starts. The goal is to protect the rest of the user's files and session from those processes and reduce their opportunities to gain privileges.
 
-For example, a compromised document reader should be able to read the copy supplied through `--file` without being able to modify the original or browse the user's home directory. The reader can still send the copy to any destination the network policy permits.
+For example, a document reader gets a [read-only copy](README.md#share-selected-files) of each selected file. The launcher validates the complete layout under `/in` before opening any input. It pins each source without following symlinks, checks its size against the remaining budget and passes the copied bytes to Bubblewrap in a sealed memory file. The reader can still send the copy to any destination the network policy permits.
 
 The launcher rejects root. Before starting the program, it checks that the user and group IDs match the caller's nonzero IDs, that the process has dropped its capabilities and that [`no_new_privs`](https://docs.kernel.org/userspace-api/no_new_privs.html) and the selected seccomp filter are active. If a check fails, the program never starts.
 
@@ -44,7 +44,7 @@ Minimize what each job can learn about the host as well as what it can change. E
 - **Keep permissions independent.** Start offline with temporary storage. Selecting a file, opening a window or choosing a less restrictive isolation level must never implicitly grant network, persistent storage or hardware access.
 - **Fail closed.** If the launcher cannot enforce the requested limits, stop before execution and explain why. Keep enforcement simple enough to review and test.
 
-**Current limits.** The [launcher](sandbox) still exposes several read-only trees under `/usr`, including `/usr/share`. It generates a private `/etc` but copies the host CA bundle when available, even offline. Host networking imports IPv4 resolver addresses and GUI mode exposes `/etc/fonts` when present. The [roadmap](ROADMAP.md#reducing-host-exposure) describes how to narrow this access.
+**Current limits.** The [launcher](sandbox) still exposes several read-only trees under `/usr`, including `/usr/share`. It generates a private `/etc`. Only host networking imports IPv4 resolver addresses and the host CA bundle, which may include locally installed roots. GUI mode exposes `/etc/fonts` when present. The [roadmap](ROADMAP.md#reducing-host-exposure) describes how to narrow this access.
 
 ## Network threat model
 

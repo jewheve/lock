@@ -54,13 +54,28 @@ The scripts use `/usr/bin/python3 -IS` and the standard library. The sandbox nee
 | `--network loopback` | Private IPv4 loopback shared only with processes inside this job. |
 | `--network host` | The host IPv4 network, including local services, subject to host firewall rules. |
 
-Only host mode imports IPv4 DNS servers. The launcher stops if namespace setup fails. GUI applications can still exchange data and open descriptors with a Wayland peer. Use CLI mode for untrusted documents.
+Only host mode imports IPv4 DNS servers and the host CA bundle when available. For offline verification or private loopback TLS, pass the required CA file as a [read-only input](#share-selected-files) and select it in the application. Keep certificate verification enabled.
+
+The launcher stops if namespace setup fails. GUI applications can still exchange data and open descriptors with a Wayland peer. Use CLI mode for untrusted documents.
 
 - Options precede the program. The default wall time is 120 seconds. A timeout returns 124. The launcher caps combined output at 16 MiB, escapes terminal controls on a TTY and preserves raw bytes when redirected. Treat redirected output as untrusted.
 - Standard input is `/dev/null`. Interactive passwords, PTYs, SSH agent forwarding and the caller's home directory are unavailable. The CLI exposes selected read-only system trees, a private home and temporary storage, five basic devices and private shared memory. It omits procfs and sysfs.
-- `--file` copies up to eight regular files into `/in`. Use simple, unique ASCII basenames and paths without symlinks. Each file is limited to 16 MiB. The aggregate limit of 32 MiB includes any `--exec-file`. A copy protects the original from writes. The program can read the entire copy.
 - `--gui` is experimental. It exposes the selected Wayland socket, procfs and more kernel interfaces. It requires Landlock ABI 6 or later for signal and abstract Unix socket scoping. `--bundle` exposes a live read-only vendor directory under `/opt`. Keep the browser's own sandbox enabled. If setup fails, the launcher stops.
 - Resource limits preserve tighter inherited values. Some limits apply per process or per real UID. Standalone launches have no aggregate memory guarantee.
+
+### Share selected files
+
+`--file FILE` places a read-only copy at `/in/BASENAME`. Use `--file-as FILE DEST` to choose a name or arrange related files under `/in/` without sharing their parent directories. For example, two files with the same name can appear side by side.
+
+```sh
+./sandbox --file-as "first/report.txt" /in/old/report.txt \
+          --file-as "second/report.txt" /in/new/report.txt \
+          diff /in/old/report.txt /in/new/report.txt
+```
+
+- Destination components can contain Unicode letters, numbers, combining marks, spaces and `_.-()`. Start each with a letter, number or underscore. Avoid trailing spaces. Each component is limited to 128 characters and 255 bytes. Duplicate paths and file/directory conflicts are rejected.
+- Both options share a limit of eight regular files. Paths to source files must contain no symlinks. Each snapshot is limited to 16 MiB. The 32 MiB total includes any `--exec-file` snapshot, which keeps its original simple ASCII basename.
+- A copy protects the original from writes. The program can read all the contents, including embedded metadata. A new name inside the sandbox does not hide the source path from the caller's command line or a signed launch request.
 
 ## Preview a network grant without privileges
 

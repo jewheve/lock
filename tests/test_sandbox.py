@@ -9,6 +9,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SANDBOX = Path(__file__).resolve().parents[1] / 'sandbox'
@@ -33,21 +34,38 @@ class SnapshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'chosen'
             path.write_bytes(b'first')
-            name, data = snapshot(str(path))
+            data = snapshot(str(path))
             path.write_bytes(b'second')
-            self.assertEqual((name, data), ('chosen', b'first'))
+            self.assertEqual(data, b'first')
 
     def test_snapshot_name_and_size_limits(self):
-        snapshot = runpy.run_path(str(SANDBOX))['snapshot']
+        box = runpy.run_path(str(SANDBOX))
         with tempfile.TemporaryDirectory() as tmp:
             for name in ('.hidden', '-option', 'a' * 129):
-                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'ASCII filename'):
-                    snapshot(str(Path(tmp) / name))
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'invalid /in/ name'):
+                    box['input_layout']([box['default_input'](str(Path(tmp) / name))])
             path = Path(tmp) / 'oversized'
             with path.open('wb') as f:
                 f.truncate(16 * 1024 * 1024 + 1)
             with self.assertRaisesRegex(ValueError, '16 MiB'):
-                snapshot(str(path))
+                box['snapshot'](str(path))
+
+    def test_snapshot_unicode_and_spaces(self):
+        box = runpy.run_path(str(SANDBOX))
+        for name in ('تقرير المراجعة.pdf', 'مُراجعة ٢.txt', 'Budget (2026).txt', 'cafe\u0301.txt'):
+            with self.subTest(name=name):
+                src = '/source/' + name
+                self.assertEqual(box['input_layout']([box['default_input'](src)]),
+                                 [(src, '/in/' + name, False)])
+        with self.assertRaisesRegex(ValueError, 'ASCII executable'):
+            box['input_layout']([], 'تقرير')
+
+    def test_snapshot_budget_before_read(self):
+        snapshot = runpy.run_path(str(SANDBOX))['snapshot']
+        with patch('builtins.open') as reader:
+            with self.assertRaisesRegex(ValueError, 'aggregate input'):
+                snapshot(str(SANDBOX), remaining=1)
+            reader.assert_not_called()
 
 
 class SandboxTests(unittest.TestCase):
@@ -69,11 +87,20 @@ class SandboxTests(unittest.TestCase):
     def test_network_modes_in_app_and_child(self):
         code = '''
 import errno, os, socket, sys
-mode = sys.argv[1]
+mode, expected_ca = sys.argv[1:]
 def check():
     with open('/etc/resolv.conf', 'rb') as resolvers:
         if mode != 'host' and resolvers.read():
             raise SystemExit('host DNS exposed')
+    with open('/etc/nsswitch.conf') as config:
+        if ('hosts: files dns' in config.read()) != (mode == 'host'):
+            raise SystemExit('unexpected DNS lookup policy')
+    ca = '/etc/ssl/certs/ca-certificates.crt'
+    if os.path.isfile(ca) != bool(expected_ca):
+        raise SystemExit('unexpected CA bundle visibility')
+    for var in ('SSL_CERT_FILE', 'CURL_CA_BUNDLE'):
+        if os.getenv(var) != (expected_ca or None):
+            raise SystemExit('unexpected CA environment')
     a, b = socket.socketpair()
     with a, b:
         a.sendall(b'X')
@@ -101,10 +128,13 @@ if not pid:
     os._exit(0)
 raise SystemExit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 '''
+        ca = '/etc/ssl/certs/ca-certificates.crt'
+        available = any(os.path.isfile(p) for p in (ca, '/etc/pki/tls/certs/ca-bundle.crt'))
         for mode in ('offline', 'loopback', 'host'):
             with self.subTest(mode=mode):
                 options = [] if mode == 'offline' else ['--network', mode]
-                result = launch(*options, 'python3', '-IS', '-c', code, mode)
+                expected_ca = ca if mode == 'host' and available else ''
+                result = launch(*options, 'python3', '-IS', '-c', code, mode, expected_ca)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(platform.machine() == 'x86_64', 'SHSTK requires x86-64')
@@ -228,6 +258,41 @@ with socket.socket() as server:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, chosen.read_bytes())
 
+    def test_input_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'تقرير 2026.txt'
+            source.write_bytes(b'one')
+            second = Path(tmp) / 'private'
+            second.mkdir()
+            (second / source.name).write_bytes(b'two')
+            (second / 'notes').write_bytes(b'private')
+            result = launch('--file', source, '--file-as', second / source.name,
+                            '/in/docs/report.txt', 'sh', '-ec', '''
+                test ! -e "$1"
+                test ! -e /in/docs/notes
+                test ! -w /in/docs
+                test ! -w /in/docs/report.txt
+                cat "/in/تقرير 2026.txt" /in/docs/report.txt
+            ''', 'sh', tmp)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b'onetwo')
+
+    def test_invalid_input_paths_stop_before_exec(self):
+        for dst in ('report', '/etc/passwd', '/input/x', '/in', '/in/', '/in//x',
+                    '/in/./x', '/in/../x', '/in/doc/..', '/in/doc/.hidden', '/in/-option',
+                    '/in/name ', '/in/a\nb', '/in/a\u202eb', '/in/' + 'ع' * 128):
+            with self.subTest(dst=dst):
+                self.assert_refused(b'/in/', '--file-as', SANDBOX, dst, 'true')
+        for first, second in (('doc', 'doc'), ('doc', 'doc/a'), ('doc/a', 'doc')):
+            with self.subTest(first=first, second=second):
+                self.assert_refused(b'duplicate input name', '--file-as', 'missing', '/in/'+first,
+                                    '--file-as', SANDBOX, '/in/'+second, 'true')
+        self.assert_refused(b'duplicate input name', '--file-as', SANDBOX, '/in/sandbox',
+                            '--exec-file', SANDBOX)
+        self.assert_refused(b'maximum 8', *(['--file', SANDBOX] * 8),
+                            '--file-as', SANDBOX, '/in/ninth', 'true')
+        self.assert_refused(b'use --check alone', '--file-as', SANDBOX, '/in/x', '--check')
+
     def test_unsafe_snapshots_stop_before_exec(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -238,6 +303,7 @@ with socket.socket() as server:
             os.mkfifo(base / 'fifo')
             cases = [
                 (b'openat2 (no symlinks)', ('--file', base / 'link')),
+                (b'openat2 (no symlinks)', ('--file-as', base / 'link', '/in/ok')),
                 (b'openat2 (no symlinks)', ('--file', base / 'alias/plain')),
                 (b'only regular files', ('--file', base / 'fifo')),
                 (b'duplicate input name', ('--file', source, '--file', source)),

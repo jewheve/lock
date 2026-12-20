@@ -6,10 +6,10 @@ The features below are proposals. The [sandbox guide](README.md#try-the-sandbox)
 
 Apply the [sandbox design principles](ARCHITECTURE.md#sandbox-design-principles) to the files the launcher reads from the host and the resources it exposes to the job.
 
-- Start with a minimal, generated `/etc`. Test which programs need account and name lookup files. Avoid importing host trust settings, DNS servers or font configuration by default. Keep certificate verification enabled whenever TLS is used.
+- Further reduce the generated `/etc`. Test which programs need account and name lookup files. Explore limiting the font configuration exposed to GUI jobs. Keep certificate verification enabled whenever TLS is used.
 - Narrow `/usr` by inspecting dependencies before execution. Test the launcher and application together, including helpers, plugins and libraries loaded after startup. Check that unrelated binaries, distribution metadata and font inventories stay hidden.
 - Keep `/sys` hidden and review which entries in `/proc` a GUI job actually needs. Test both ordinary file access and descriptors received from the desktop.
-- Keep application data temporary by default and discard it when the job and its children exit. Let the caller choose individual files and their paths inside the sandbox. Offer separate, opt-in storage per application with a default limit of 1 GiB, adjustable by the caller. Verify that concurrent launches share the limit.
+- Keep [selected file inputs](README.md#share-selected-files) independent of storage across launches. Offer separate, opt-in storage per application with a default limit of 1 GiB, adjustable by the caller. Verify that concurrent launches share the limit and that ordinary launches still discard private data when the job and its children exit.
 
 ## Three sandbox isolation profiles
 

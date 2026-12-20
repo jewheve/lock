@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 
 BWRAP = '/usr/bin/bwrap'
 MB = 1024 * 1024
@@ -29,6 +30,7 @@ ENV = dict(PATH='/usr/bin:/usr/sbin', LANG='C.UTF-8', HOME='/home/box',
 EXAMPLES = """Offline by default. Host mode shares the host's IPv4 network, including loopback.
   sandbox --check
   sandbox --file ./notes.txt wc -l /in/notes.txt
+  sandbox --file-as "my notes.txt" /in/docs/notes.txt wc -l /in/docs/notes.txt
   sandbox --exec-file ./my-tool --version
   sandbox --network host allow-network --ip 10.0.0.20 --port 22 -- ssh -T user@10.0.0.20 id
   sandbox --gui chromium --ozone-platform=wayland
@@ -238,15 +240,45 @@ def pinned(path):
 def stamp(st):
     return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
 
-def snapshot(path, executable=False):
-    name=os.path.basename(path)
-    check(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}',name),
-          'use a plain ASCII filename without a leading dot or dash')
+def default_input(path):
+    return path, '/in/' + os.path.basename(path)
+
+def check_destination(dest):
+    # Validate the exact spelling that Bubblewrap will see. Never normalize
+    # away a dot component or let a data file replace a system path.
+    check(dest.startswith('/in/') and len(os.fsencode(dest)) < 4096,
+          'expected a destination below /in/')
+    for part in dest[4:].split('/'):
+        check(0 < len(part) <= 128 and len(os.fsencode(part)) <= 255
+              and (part[0].isalnum() or part[0] == '_') and not part.endswith(' ')
+              and all(ch.isalnum() or ch in '_.- ()' or unicodedata.category(ch).startswith('M')
+                      for ch in part),
+              'invalid /in/ name: use letters, numbers, marks, spaces and _.-()')
+
+def input_layout(files, program=None):
+    # Reject conflicting destinations before opening any input.
+    check(len(files) <= 8, 'maximum 8 input files')
+    layout = []
+    if program is not None:
+        check(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}',os.path.basename(program)),
+              'use a plain ASCII executable filename without a leading dot or dash')
+        layout.append((*default_input(program), True))
+    for path,dest in files:
+        check_destination(dest)
+        for _,previous,_ in layout:
+            check(dest != previous and not dest.startswith(previous+'/')
+                  and not previous.startswith(dest+'/'),
+                  'duplicate input name or file/directory conflict')
+        layout.append((path,dest,False))
+    return layout
+
+def snapshot(path, *, executable=False, remaining=32*MB):
     pin=pinned(path)
     try:
         st=os.fstat(pin)
         check(stat.S_ISREG(st.st_mode) and st.st_size<=16*MB,
               'only regular files up to 16 MiB are accepted')
+        check(st.st_size<=remaining,'aggregate input exceeds 32 MiB')
         # Do not import dynamic kernel files even if they look regular.
         buf=(c.c_long*64)()
         check(c.CDLL(None).fstatfs(pin,c.byref(buf))==0 and
@@ -260,10 +292,10 @@ def snapshot(path, executable=False):
         # Reopen only our own pinned object, never the user-controlled path.
         with open('/proc/self/fd/'+str(pin),'rb',buffering=0) as f:
             check(stamp(os.fstat(f.fileno()))==stamp(st),'input changed before read')
-            data=f.read(16*MB+1)
+            data=f.read(st.st_size+1)
             check(len(data)==st.st_size and stamp(os.fstat(f.fileno()))==stamp(st),
                   'unstable or incomplete input')
-            return name,data
+            return data
     finally:
         os.close(pin)
 
@@ -301,7 +333,7 @@ def construct(command, files, gui, bundle, exec_file, fds, network):
     st = os.stat(BWRAP)
     check(st.st_uid==os.stat('/usr/bin').st_uid and not st.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022),
           'require a non-setuid, non-group/world-writable system bwrap')
-    check(len(files) <= 8, 'maximum 8 input files')
+    inputs = input_layout(files, command[0] if exec_file else None)
     a = [BWRAP,'--unshare-user','--unshare-ipc','--unshare-pid',
          '--unshare-uts','--unshare-cgroup','--disable-userns','--assert-userns-disabled',
          '--cap-drop','ALL','--new-session','--die-with-parent','--hostname','box',
@@ -363,30 +395,34 @@ def construct(command, files, gui, bundle, exec_file, fds, network):
     blob('/etc/passwd',f'box:x:{uid}:{gid}:box:/home/box:/bin/sh\n'.encode())
     blob('/etc/group',f'box:x:{gid}:\n'.encode())
     blob('/etc/hosts',b'127.0.0.1 localhost box\n')
-    blob('/etc/nsswitch.conf',b'passwd: files\ngroup: files\nhosts: files dns\n')
-    names = set()
-    total=0
-    if exec_file:
-        name,data=snapshot(command[0],True)
-        names.add(name)
-        total=len(data)
-        blob('/in/'+name,data,'0500')
-        command=['/in/'+name,*command[1:]]
-    for item in files:
-        name,data = snapshot(item)
-        total+=len(data)
-        check(total<=32*MB,'aggregate input exceeds 32 MiB')
-        check(name not in names,'duplicate input name')
-        names.add(name)
-        blob('/in/'+name,data,'0400')
-    # Provide numeric resolvers and public CA material, never the /etc tree.
+    remaining = 32*MB
+    for path,dest,executable in inputs:
+        data = snapshot(path,executable=executable,remaining=remaining)
+        remaining -= len(data)
+        blob(dest,data,'0500' if executable else '0400')
+        if executable:
+            command = [dest,*command[1:]]
+    # A system trust bundle may include locally installed roots. Only host
+    # mode imports it or looks up host DNS settings.
     dns = b''
+    hosts = b'files'
     if network == 'host':
+        hosts = b'files dns'
         try:
             with open('/etc/resolv.conf','rb') as cfg:
                 dns = resolvers(cfg.read(32768))
         except FileNotFoundError:
             pass
+        for path in ('/etc/ssl/certs/ca-certificates.crt','/etc/pki/tls/certs/ca-bundle.crt'):
+            if os.path.isfile(path):
+                with open(path,'rb') as cert:
+                    ca = cert.read(4*MB+1)
+                check(len(ca)<=4*MB,'oversize CA bundle')
+                target = '/etc/ssl/certs/ca-certificates.crt'
+                blob(target,ca)
+                a.extend(['--setenv','SSL_CERT_FILE',target,'--setenv','CURL_CA_BUNDLE',target])
+                break
+    blob('/etc/nsswitch.conf',b'passwd: files\ngroup: files\nhosts: '+hosts+b'\n')
     blob('/etc/resolv.conf',dns)
     if gui:
         wd = os.environ.get('WAYLAND_DISPLAY','wayland-0')
@@ -404,16 +440,6 @@ def construct(command, files, gui, bundle, exec_file, fds, network):
     bootstrap=CHECK_BOOT+(GUI_BOOT if gui else '')+'\nos.execvp(sys.argv[1],sys.argv[1:])'
     command=['/usr/bin/python3','-IS','-c',bootstrap,str(int(gui)),str(uid),str(gid),
              str(int(network == 'offline')),*command]
-    # Only the public trust bundle. Do not mount /etc/ssl or /etc/pki.
-    for bundle in ('/etc/ssl/certs/ca-certificates.crt','/etc/pki/tls/certs/ca-bundle.crt'):
-        if os.path.isfile(bundle):
-            with open(bundle,'rb') as cert:
-                ca = cert.read(4*MB+1)
-            check(len(ca)<=4*MB,'oversize CA bundle')
-            blob('/etc/ssl/certs/ca-certificates.crt',ca)
-            a.extend(['--setenv','SSL_CERT_FILE','/etc/ssl/certs/ca-certificates.crt',
-                      '--setenv','CURL_CA_BUNDLE','/etc/ssl/certs/ca-certificates.crt'])
-            break
     fds.append(seccomp(gui,network))
     a.extend(['--remount-ro','/','--seccomp',str(fds[-1]),'--',*command])
     return a,fds
@@ -526,6 +552,8 @@ def test(condition,name):
 test(os.getuid()!=0 and os.environ['HOME']=='/home/box' and os.getcwd()=='/home/box','identity and private home')
 test(not any(os.path.exists(p) for p in ('/sys','/proc','/root','/var/run','/etc/shadow','/dev/kvm','/dev/net/tun','/usr/local','/opt')), 'hidden paths')
 test(not any(v in os.environ for v in ('SSH_AUTH_SOCK','DBUS_SESSION_BUS_ADDRESS','DISPLAY','WAYLAND_DISPLAY','SANDBOX_CANARY')),'environment')
+test(not os.path.exists('/etc/ssl') and not os.path.exists('/etc/pki') and
+     not os.path.getsize('/etc/resolv.conf'), 'private offline configuration')
 lib=ctypes.CDLL(None,use_errno=True)
 test(lib.prctl(39,0,0,0,0)==1 and lib.prctl(21,0,0,0,0)==2,'no-new-privileges and seccomp')
 test(lib.prctl(0x4c4f434b,0,0,0,0)==-1 and ctypes.get_errno()==errno.ENOMSG,'CLI filter marker')
@@ -570,7 +598,10 @@ def main():
     parser.add_argument('--network', choices=('offline', 'loopback', 'host'), action='append',
                         help='default offline, private IPv4 loopback, or shared host IPv4')
     parser.add_argument('--gui',action='store_true',help='Wayland only, experimental')
-    parser.add_argument('--file',action='append',default=[],help='snapshot a file at /in/BASENAME')
+    parser.add_argument('--file',action='append',default=[],type=default_input,
+                        help='snapshot a file at /in/BASENAME')
+    parser.add_argument('--file-as',dest='file',action='append',nargs=2,metavar=('FILE','DEST'),
+                        help='snapshot a file at a chosen path below /in/')
     parser.add_argument('--exec-file',action='store_true',help='execute an explicit local snapshot in /in')
     parser.add_argument('--bundle',help='read-only vendor directory under /opt')
     parser.add_argument('--seconds',type=int,default=120)
