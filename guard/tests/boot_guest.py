@@ -4,6 +4,7 @@ import errno
 import os
 from pathlib import Path
 import pty
+import secrets
 import select
 import shutil
 import signal
@@ -13,8 +14,10 @@ import sys
 import time
 
 sys.path.insert(0, '/usr/local/lib/lock-guard')
+sys.path.insert(0, '/root/test2/netlab/tests')
 import policy as p
 from nf import need
+from packet_evidence import capture
 
 GUARD = '/usr/local/sbin/lock-guard'
 REQUEST = '/usr/local/bin/allow-network'
@@ -38,6 +41,17 @@ def active(unit):
 
 
 def prepare():
+    print('TEST 2 guest packages', run('dpkg-query', '-W', 'nftables', 'tcpdump', 'iproute2',
+          'systemd', 'openssh-client', 'python3').decode().splitlines())
+    need(Path('/sys/fs/cgroup/cgroup.controllers').is_file(), 'requires cgroup v2')
+    # Repeat the UID matrix before enrollment, entirely in nested test namespaces.
+    unit = 'lg' + secrets.token_hex(16) + '.service'
+    sp.run(['systemd-run', '--unit=' + unit, '--slice=system.slice', '--service-type=exec',
+            '--wait', '--pipe', '--collect', '-p', 'RuntimeMaxSec=150s', '--',
+            '/usr/bin/python3', '-IBSu', '/root/test2/netlab/tests/traffic_lab.py', '--capture'],
+           env=p.ENV, timeout=165, check=True)
+    need(socket.if_nameindex() == [(1, 'lo')] and b'lock_guard' not in run('nft', 'list', 'tables'),
+         'guest network changed by namespace lab')
     # Local disposable test keys exercise verification, not signer isolation.
     for key in ('admin', 'jobs'):
         run('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key)
@@ -71,6 +85,7 @@ def network():
         run('ip', '-n', peer, 'addr', 'add', prefix + '.' + end + '/24', 'dev', 'eth0')
         run('ip', '-n', peer, 'link', 'set', 'eth0', 'up')
         run('ip', '-n', peer, 'route', 'add', 'default', 'via', prefix + '.1')
+    run('ip', '-n', 'server', 'addr', 'add', '198.51.100.21/32', 'dev', 'eth0')
     Path('/proc/sys/net/ipv4/ip_forward').write_text('1\n')
     server = """
 import select, socket
@@ -80,9 +95,17 @@ for port in (80, 443, 8080):
     sock.bind(('198.51.100.20', port))
     sock.listen()
     ports.append(sock)
+for address, port in [('198.51.100.20', 8080), ('198.51.100.20', 443), ('198.51.100.21', 8080)]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((address, port))
+    ports.append(sock)
 print('ready', flush=True)
 while True:
     for s in select.select(ports, [], [])[0]:
+        if s.type == socket.SOCK_DGRAM:
+            data, source = s.recvfrom(32)
+            s.sendto(data, source)
+            continue
         with s.accept()[0] as conn:
             conn.sendall(b'REACHED')
 """
@@ -125,12 +148,13 @@ def check_paths():
 
 
 @contextmanager
-def challenge(status, port, argv):
+def challenge(status, port, argv, *, target=TARGET, proto='tcp', seconds=90):
     # Each installed client gets a distinct controlling terminal and cgroup.
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve(REQUEST, [REQUEST, '--user', 'labuser', '--ip', TARGET, '--port',
-                            str(port), '--seconds', '90', '--cwd', '/tmp', '--', *argv], p.ENV)
+        os.execve(REQUEST, [REQUEST, '--user', 'labuser', '--ip', target, '--port',
+                            str(port), '--proto', proto, '--seconds', str(seconds),
+                            '--cwd', '/tmp', '--', *argv], p.ENV)
     try:
         output = b''
         while b'Paste signature only > ' not in output:
@@ -142,7 +166,7 @@ def challenge(status, port, argv):
         need(msg['argv'] == argv and msg['path'] == os.path.realpath(argv[0])
              and msg['cwd'] == '/tmp' and msg['executable'] == p.sha(Path(msg['path']).read_bytes())
              and (msg['uid'], msg['gid'], msg['ip'], msg['port'], msg['proto'], msg['seconds'])
-             == (1200, 1200, TARGET, port, 'tcp', 90)
+             == (1200, 1200, target, port, proto, seconds)
              and all(msg[k] == status[k] for k in ('boot', 'host', 'policy')), 'unexpected challenge')
         yield pid, fd, msg
     finally:
@@ -252,6 +276,40 @@ print('REACHED', flush=True)
     print('PASS allow-network requested a signed job, child twice on 8080, wrong port denied, sibling UID 1200 and root denied during grant')
 
 
+def signed_udp(status):
+    job = '/usr/local/lib/lock-lab/udp_job.py'
+    checkpoint = Path('/run/lock-udp-resume')
+    need(not checkpoint.exists(), 'unexpected UDP checkpoint')
+    alternate = '198.51.100.21'
+    expected = [(TARGET, 8080, m) for m in b'ade']
+    expected += [(TARGET, 443, ord('h')), (alternate, 8080, ord('i'))]
+
+    def while_active():
+        for mode, uid in [('root', 0), ('sibling', 1200)]:
+            sp.run([job, mode], user=uid, group=uid, extra_groups=[], cwd='/',
+                   env=p.ENV, timeout=6, check=True)
+        checkpoint.touch(exist_ok=False)
+
+    try:
+        need(guard('status') == status, 'owner changed before UDP')
+        with capture('signed', expected):
+            for mode, target, port in [('primary', TARGET, 8080), ('port', TARGET, 443),
+                                       ('address', alternate, 8080)]:
+                with challenge(status, port, [job, mode], target=target,
+                               proto='udp', seconds=12) as (pid, fd, msg):
+                    approve(fd, msg)
+                    code, output = finish(pid, fd, while_active if mode == 'primary' else None)
+                    need(code == 0 and checkpoint.exists() and b'UDP JOB OK' in output.splitlines()
+                         and b'cleanup unconfirmed' not in output, 'signed UDP job failed: ' + mode)
+                print('PASS signed UDP', mode, target, port)
+        need(guard('status') == status, 'owner changed after UDP')
+    finally:
+        checkpoint.unlink(missing_ok=True)
+    print('PASS signed UID 1200, NoNewPrivs=1, CapBnd=0, setuid(0) refused with EPERM')
+    print('PASS signed UDP root and sibling denied, alternate port and IP require separate grants')
+    print('PASS signed UDP reused and fresh sockets allowed during grant, denied after expiry')
+
+
 def exercise():
     need(active(BOOT) and active(NETWORK), 'guard or networkd startup failed')
     status = guard('status')
@@ -279,6 +337,7 @@ def exercise():
         print('PASS installed guard denied direct root edit after re-exec')
         interrupted_job(status)
         approved_job(status)
+        signed_udp(status)
         check_paths()
         need(server.poll() is None and guard('status') == status, 'lost peer or owner')
     finally:

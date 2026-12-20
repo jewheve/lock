@@ -7,11 +7,18 @@ sha256sum -c SHA256SUMS
 work=$(mktemp -d)
 root="$work/root"
 sudo mmdebstrap --variant=minbase --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
-  --include=systemd-sysv,dbus,udev,linux-image-amd64,initramfs-tools,iproute2,nftables,python3,openssh-client,passwd,ca-certificates \
+  --include=systemd-sysv,dbus,udev,linux-image-amd64,initramfs-tools,iproute2,nftables,tcpdump,python3,openssh-client,passwd,ca-certificates \
   trixie "$root" https://deb.debian.org/debian
 sudo make DESTDIR="$root" install
 sudo install -d -m 0700 "$root/root/test2"
 sudo install -m 0600 tests/boot_guest.py examples/forward.nft examples/network-manager.conf "$root/root/test2/"
+# A second copy of the namespace lab runs inside the NIC-free guest. No
+# capture program or additional test files are installed on the builder.
+lab="$root/root/test2/netlab"
+sudo install -d -m 0700 "$lab/tests"
+sudo install -m 0600 nf.py policy.py runtime.py engine.nft guard.nft "$lab/"
+sudo install -m 0600 tests/{traffic_lab,netns_lab,packet_evidence}.py "$lab/tests/"
+sudo install -D -m 0755 tests/udp_job.py "$root/usr/local/lib/lock-lab/udp_job.py"
 sudo tee "$root/etc/systemd/system/lock-test2.service" >/dev/null <<'UNIT'
 [Unit]
 Description=Test 2 in a disposable guest

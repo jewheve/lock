@@ -68,6 +68,20 @@ def expect(control, value):
     nf.need(control.recv(64) == value, 'unexpected peer result for ' + repr(value))
 
 
+def captured_matrix(control, udp, other):
+    from tests.packet_evidence import capture
+    # Derive expected markers separately from the sender's port decisions.
+    expected = [(PEER, 18081 if n % 2 else 18082, n)
+                for n in (9, 10, 11, 12, 13, 14, 25, 27, 29, 42, 44, 46)]
+    with capture('matrix', expected):
+        control.sendall(b'listening')
+        for _ in range(36):
+            op = control.recv(64)
+            nf.need(op in (b'udp', b'other'), 'unexpected UID probe')
+            control.sendall(receive(udp if op == b'udp' else other))
+    control.sendall(b'captured')
+
+
 def peer(control):
     isolate()
     control.sendall(b'isolated')
@@ -82,7 +96,9 @@ def peer(control):
             op = control.recv(64)
             if op in (b'', b'end'):
                 return
-            if op == b'connect':
+            if op == b'capture':
+                captured_matrix(control, udp, other)
+            elif op == b'connect':
                 inbound.append(socket.create_connection((HOST, 18022), timeout=2))
                 control.sendall(b'connected')
             elif op in (b'first', b'second'):
@@ -276,6 +292,10 @@ def exercise(control, ident, check_uid):
         observe(control, first, b'first', b'X')
         observe(control, udp, b'udp', b'X', (PEER, 18081))
         observe(control, udp, b'other', b'X', (PEER, 18082))
+        capture = sys.argv[1:] == ['--capture']
+        if capture:
+            control.sendall(b'capture')
+            expect(control, b'listening')
         check_uid('control')
         sock.bind((0, 0))
         owner = nf.Netfilter(sock)
@@ -285,6 +305,8 @@ def exercise(control, ident, check_uid):
         owner.adopt(current.handle)
         nf.need(r.live_rows(empty=True) == rows, 'wrong lab policy')
         check_uid_grants(check_uid, owner, ident, rows)
+        if capture:
+            expect(control, b'captured')
         check_ipv6(control, udp6, loop6, blocked=True)
         observe(control, first, b'first', b'X')
         with incoming(control, server) as second:
