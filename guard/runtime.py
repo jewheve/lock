@@ -321,7 +321,8 @@ def submit(op, approval=None):
     with locked('client.lock'):
         if op != 'install':
             need((RUN / 'state.json').exists(), 'no verified guard, no automatic activation')
-            sp.run([CTL, 'is-active', '--quiet', 'lock-guard.socket'], check=True, timeout=5, env=p.ENV)
+            check = sp.run([CTL, 'is-active', '--quiet', 'lock-guard.socket'], timeout=5, env=p.ENV)
+            need(check.returncode == 0, 'owner socket inactive or unverifiable, refusing request')
         request, reply = RUN / 'request', RUN / 'reply'
         need(not request.exists(), 'pending request, investigate before recovery')
         reply.unlink(missing_ok=True)

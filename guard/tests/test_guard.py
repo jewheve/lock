@@ -222,6 +222,18 @@ class Scope(unittest.TestCase):
                 r.submit('grant')
             run.assert_not_called()
 
+    def test_inactive_socket_never_starts_a_worker(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as d, patch.object(r, 'RUN', Path(d)), \
+                patch.object(sp, 'run', return_value=Mock(returncode=3)) as run:
+            (r.RUN / 'state.json').touch()
+            for op in ('status', 'grant', 'release'):
+                with self.subTest(op=op), self.assertRaisesRegex(ValueError, 'owner socket inactive'):
+                    r.submit(op)
+                run.assert_called_once_with([r.CTL, 'is-active', '--quiet', 'lock-guard.socket'],
+                                            timeout=5, env=p.ENV)
+                self.assertFalse((r.RUN / 'request').exists())
+                run.reset_mock()
+
 
 class Keys(unittest.TestCase):
     @classmethod
