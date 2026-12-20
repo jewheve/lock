@@ -42,7 +42,7 @@ def active(unit):
 
 def prepare():
     print('TEST 2 guest packages', run('dpkg-query', '-W', 'nftables', 'tcpdump', 'iproute2',
-          'systemd', 'openssh-client', 'python3').decode().splitlines())
+          'systemd', 'openssh-client', 'python3', 'bubblewrap', 'libseccomp2').decode().splitlines())
     need(Path('/sys/fs/cgroup/cgroup.controllers').is_file(), 'requires cgroup v2')
     # Repeat the UID matrix before enrollment, entirely in nested test namespaces.
     unit = 'lg' + secrets.token_hex(16) + '.service'
@@ -131,6 +131,14 @@ else:
 """
 
 
+CHILD_PROBE = """
+import subprocess, sys
+def probe(port):
+    return subprocess.check_output([sys.executable, '-IS', '-c', sys.argv[1], str(port)],
+                                   timeout=10).strip()
+"""
+
+
 def probe(port, expected, peer=False, uid=0):
     prefix = ['ip', 'netns', 'exec', 'client'] if peer else []
     result = sp.check_output([*prefix, '/usr/bin/python3', '-IS', '-c', CLIENT, str(port)],
@@ -198,30 +206,63 @@ def approve(fd, msg):
     os.write(fd, (signature + '\n').encode())
 
 
+def check_cancelled(status, msg, code, output):
+    need(code == 130 and b'cancelled' in output, 'interrupted request did not cancel')
+    need(b'unconfirmed' not in output, 'job cleanup unconfirmed')
+    unit = msg['tag'] + '.service'
+    need(not active(unit), 'job still active')
+    events = Path('/sys/fs/cgroup/system.slice') / unit / 'cgroup.events'
+    try:
+        need('populated 0' in events.read_text().splitlines(), 'job cgroup still populated')
+    except FileNotFoundError:
+        pass  # systemd already collected the transient cgroup.
+    need(not (Path('/run/lock-guard-ready') / msg['tag']).exists(), 'gate left open')
+    need(guard('status') == status, 'owner changed on interruption')
+
+
 def interrupted_job(status):
     with challenge(status, 8080, ['/usr/bin/true']) as (pid, fd, msg):
         os.kill(pid, signal.SIGINT)
-        code, output = finish(pid, fd)
-        need(code == 130 and b'cancelled' in output, 'interrupted request did not cancel')
-        unit = msg['tag'] + '.service'
-        need(not active(unit), 'waiting job still active')
-        events = Path('/sys/fs/cgroup/system.slice') / unit / 'cgroup.events'
-        try:
-            need('populated 0' in events.read_text().splitlines(), 'waiting cgroup still populated')
-        except FileNotFoundError:
-            pass  # systemd already collected the transient cgroup.
-        need(not (Path('/run/lock-guard-ready') / msg['tag']).exists(), 'gate left open')
-        need(guard('status') == status, 'owner changed on interruption')
+        check_cancelled(status, msg, *finish(pid, fd))
     print('PASS interrupted approval stopped waiting job and preserved owner')
+
+
+def tcp_grants():
+    rows = p.parse(run('nft', '-j', '-n', 'list', 'set', 'inet', 'lock_guard', 'tcp4'))
+    grants, = [row['set'] for row in rows['nftables'] if 'set' in row]
+    return len(grants.get('elem', []))
+
+
+def interrupted_sandbox(status):
+    # Exercise the installed client, the signed launcher and a real sandbox child.
+    workload = CHILD_PROBE + """
+import os, time
+if os.getcwd() != '/home/box' or os.path.exists('/proc') or os.path.exists('/usr/local'):
+    sys.exit(1)
+if probe(8080) != b'REACHED' or probe(443) != b'DENIED' or probe(8080) != b'REACHED':
+    sys.exit(2)
+print('LEASE ACTIVE', flush=True)
+time.sleep(60)
+"""
+    argv = ['/usr/local/bin/sandbox', '--network', 'host', '/usr/bin/python3', '-IS', '-c', workload, CLIENT]
+    need(tcp_grants() == 0, 'unexpected TCP grant before sandbox')
+    with challenge(status, 8080, argv) as (pid, fd, msg):
+        def cancel():
+            need(tcp_grants() == 1, 'missing active sandbox grant')
+            os.kill(pid, signal.SIGINT)
+
+        start = time.monotonic()
+        approve(fd, msg)
+        check_cancelled(status, msg, *finish(pid, fd, cancel))
+        need(tcp_grants() == 0 and time.monotonic() - start < msg['seconds'],
+             'early TCP release not confirmed')
+    print('PASS signed sandbox child reached only 8080, cancellation removed the grant before expiry')
 
 
 def overlapping_job(status, first):
     # The first job remains alive on 8080. A second grant covers 443 only.
-    code = """
-import subprocess, sys
-def probe(port):
-    return subprocess.check_output([sys.executable, '-IS', '-c', sys.argv[1], port], timeout=10).strip()
-if probe('443') != b'REACHED' or probe('8080') != b'DENIED':
+    code = CHILD_PROBE + """
+if probe(443) != b'REACHED' or probe(8080) != b'DENIED':
     sys.exit(1)
 print('SECOND OK')
 """
@@ -239,14 +280,11 @@ def approved_job(status):
     need(not checkpoint.exists(), 'unexpected test checkpoint')
     # Bracket the concurrent probes with two successful deliveries. A dead
     # listener or an expired grant must never look like a sibling denial.
-    workload = """
-import os, subprocess, sys, time
+    workload = CHILD_PROBE + """
+import os, time
 if os.getuid() != 1200 or os.getcwd() != '/tmp':
     sys.exit(1)
-def request(port):
-    return subprocess.check_output([sys.executable, '-IS', '-c', sys.argv[1], str(port)],
-                                   timeout=10).strip()
-if request(8080) != b'REACHED' or request(443) != b'DENIED':
+if probe(8080) != b'REACHED' or probe(443) != b'DENIED':
     sys.exit(2)
 print('LEASE ACTIVE', flush=True)
 for _ in range(650):
@@ -255,7 +293,7 @@ for _ in range(650):
     time.sleep(0.1)
 else:
     sys.exit(3)
-if request(8080) != b'REACHED':
+if probe(8080) != b'REACHED':
     sys.exit(4)
 print('REACHED', flush=True)
 """
@@ -337,6 +375,7 @@ def exercise():
         print('PASS installed guard denied direct root edit after re-exec')
         interrupted_job(status)
         approved_job(status)
+        interrupted_sandbox(status)
         signed_udp(status)
         check_paths()
         need(server.poll() is None and guard('status') == status, 'lost peer or owner')

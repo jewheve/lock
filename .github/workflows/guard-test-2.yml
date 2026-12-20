@@ -7,6 +7,7 @@ on:
       - 'guard/**'
       - 'tests/test_2.py'
       - 'allow-network'
+      - 'sandbox'
       - '!guard/*.md'
       - '!guard/SHA256SUMS'
       - '.github/workflows/guard-test-2.yml'

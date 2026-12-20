@@ -7,9 +7,10 @@ sha256sum -c SHA256SUMS
 work=$(mktemp -d)
 root="$work/root"
 sudo mmdebstrap --variant=minbase --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
-  --include=systemd-sysv,dbus,udev,linux-image-amd64,initramfs-tools,iproute2,nftables,tcpdump,python3,openssh-client,passwd,ca-certificates \
+  --include=systemd-sysv,dbus,udev,linux-image-amd64,initramfs-tools,iproute2,nftables,tcpdump,python3,openssh-client,passwd,ca-certificates,bubblewrap,libseccomp2 \
   trixie "$root" https://deb.debian.org/debian
 sudo make DESTDIR="$root" install
+sudo install -m 0755 ../sandbox "$root/usr/local/bin/sandbox"
 sudo install -d -m 0700 "$root/root/test2"
 sudo install -m 0600 tests/boot_guest.py examples/forward.nft examples/network-manager.conf "$root/root/test2/"
 # A second copy of the namespace lab runs inside the NIC-free guest. No
