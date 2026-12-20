@@ -5,6 +5,37 @@ The [adopted goal](../ARCHITECTURE.md#network-threat-model) covers direct
 traffic and unauthorized firewall changes. The guard refuses to start a root
 job. A process that changes UID within a job must still obey the same policy.
 
+## Results on 20 December 2026
+
+**All 36 UDP observations matched the [matrix below](#observe-live-packets-in-the-isolated-lab).**
+The peer received 12 expected datagrams and reported 24 timeouts. In each
+round the two ports gave the same results before and after the UID change,
+including on a fresh socket. Both the owner and static policy matched the
+original readback at the end.
+
+| Environment | Evidence |
+| --- | --- |
+| Local review environment, Linux 6.18.64 x86-64, Python 3.13.5, OpenSSH 10.0p2 | All 69 guard tests passed, including 11 new tests. The ownership and traffic modes returned 77 (incomplete). This environment had no nft executable, administrative capabilities or systemd manager. |
+| [Isolated lab](https://github.com/jewheve/lock/actions/runs/50639986614/job/156257773425), Ubuntu 26.04.1 x86-64, Linux 7.0.0-1024-azure, systemd 259, nftables 1.1.6 | All six direct changes succeeded on the control table and failed on the owned one. Readback stayed stable. The UID matrix passed. Separate probes confirmed TCP expiry, continued inbound replies and IPv6 denial. |
+| [Disconnected Debian 13 guest](https://github.com/jewheve/lock/actions/runs/50639986614/job/156257773221), Linux 6.12.117+deb13-amd64, systemd 257.13, nftables 1.1.3 | Four boots passed. The approved child reached TCP 8080 twice. An independent root process and a sibling with the same UID were denied during the grant. Two overlapping signed jobs kept distinct permissions. Boot 3 deliberately withheld the policy and networkd stayed down. Boot 4 applied a signed disable. |
+| [Regression suite](https://github.com/jewheve/lock/actions/runs/50640289823), including the [signer tests](https://github.com/jewheve/lock/actions/runs/50640289823/job/156258726593) | 106 passed and one skipped. Shadow stack support remains unverified because the runner's Python had no active baseline. |
+
+The [live revision](https://github.com/jewheve/lock/commit/4b7b26dc77b1bc857c96f0ea75a0955c657a354ad4dd477c80412c4c4633d322)
+used the default [guard.nft](../guard/guard.nft) for UDP traffic and the
+[forwarding example](../guard/examples/forward.nft) for the ownership controls.
+The [next revision](https://github.com/jewheve/lock/commit/57df5256ca12aacb647ba8217b8d6ef9f5404c5f7817998e2ccb4bbf5db3e803)
+added the two offline CLI checks. The guard implementation and live lab
+were unchanged. The observations are from the receiving application with
+a 650 ms window per denial. Independent packet captures and a full
+installed-job UID transition remain open.
+
+For reproduction, the guest reported policy digest
+`1a08ad35d336ac618a386b48360cf182d98dffa5565c2cedfb948b3bd5125dfe`.
+The guest and ownership lab both reported compiled digest
+`39b72369c9b6c6e82f2b0376f7720bc58b954c86fa5f3cadeaed85990a8d2a9f`
+for the forwarding example. Fresh guest keys and enrollment change the
+policy digest on each run.
+
 ## Run the worker checks locally
 
 From the repository root, use an ordinary account with Python 3.12+, OpenSSH
