@@ -20,8 +20,12 @@ def ask(text):
         return inp.readline(32768).strip()
 
 
+def pretty(doc):
+    return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True)
+
+
 def output(doc):
-    print(json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True), flush=True)
+    print(pretty(doc), flush=True)
 
 
 def file(path):
@@ -33,16 +37,17 @@ def file(path):
 
 def policy_sign(a):
     need(os.geteuid() != 0, 'sign on a trusted device as an ordinary user')
+    engine = p.ENGINE.read_bytes()
     message = dict(domain=p.POLICY, host=a.host, revision=a.revision, previous=a.previous,
                    action='disable' if a.disable else 'apply',
                    rules='' if a.disable else file(a.rules).decode('ascii'),
-                   engine=p.sha(p.ENGINE.read_bytes()), grant_key=p.keyline(file(a.grants).decode()))
+                   engine=p.sha(engine), grant_key=p.keyline(file(a.grants).decode()))
     p.check_policy(message)
-    output({k: v for k, v in message.items() if k != 'rules'})
+    review = pretty({k: v for k, v in message.items() if k != 'rules'})
     if not a.disable:
-        print('Owner rules\n' + message['rules'] + '\nFixed engine\n' + p.ENGINE.read_text(), flush=True)
+        review += '\nOwner rules\n' + message['rules'] + '\nFixed engine\n' + engine.decode('ascii')
     verb = 'DISABLE' if a.disable else 'SIGN'
-    need(ask('Check target, role and complete policy. Type ' + verb + ' > ') == verb, 'cancelled')
+    need(ask(review + '\nCheck target, role and complete policy. Type ' + verb + ' > ') == verb, 'cancelled')
     envelope = p.sign(message, a.key, p.POLICY)
     with a.out.open('xb') as dest:
         dest.write(p.pack(envelope))
@@ -53,8 +58,8 @@ def job_sign(a):
     need(os.geteuid() != 0, 'use a trusted signer')
     job = p.check_job(p.parse(p.decode(ask('Paste job challenge > '))))
     need(job['host'] == a.host and job['policy'] == a.policy, 'host or approved policy mismatch')
-    output(job)
-    need(ask('Review command, identity, endpoint and duration. Type GRANT > ') == 'GRANT', 'cancelled')
+    prompt = '\nReview command, identity, endpoint and duration. Type GRANT > '
+    need(ask(pretty(job) + prompt) == 'GRANT', 'cancelled')
     p.check_job(job)
     sig = p.sign(job, a.key, p.JOB)
     p.check_job(job)

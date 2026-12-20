@@ -1,5 +1,5 @@
 """Offline tests. Real Ed25519 signatures. No firewall or service calls."""
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import configparser
 import errno
 import io
@@ -108,6 +108,35 @@ class LaunchGate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'binary changed'):
             r.wait_for_gate(self.payload)
         self.execute.assert_not_called()
+
+
+class JobCleanup(unittest.TestCase):
+    def test_release_after_stop_error(self):
+        proc = Mock()
+        proc.poll.return_value = None
+        gate = Mock()
+        gate.name = TAG
+        approval = object()
+        for error in (sp.TimeoutExpired('systemctl', 10), sp.CalledProcessError(1, 'systemctl'),
+                      FileNotFoundError('systemctl')):
+            with self.subTest(error=error), patch.object(sp, 'run', side_effect=error), \
+                    patch.object(r, 'submit') as submit, redirect_stderr(io.StringIO()) as err:
+                r.finish_job(proc, gate, approval)
+                submit.assert_called_once_with('release', approval)
+                self.assertIn('stop', err.getvalue())
+
+    def test_gate_error_still_stops_waiter_without_approval(self):
+        proc = Mock()
+        proc.poll.return_value = None
+        gate = Mock()
+        gate.name = TAG
+        gate.unlink.side_effect = OSError('gate busy')
+        with patch.object(sp, 'run') as stop, patch.object(r, 'submit') as submit, \
+                redirect_stderr(io.StringIO()) as err:
+            r.finish_job(proc, gate, None)
+        self.assertIn('gate busy', err.getvalue())
+        stop.assert_called_once_with([r.CTL, 'stop', TAG + '.service'], env=p.ENV, timeout=10, check=True)
+        submit.assert_not_called()
 
 
 class DescriptorExecution(unittest.TestCase):
@@ -341,7 +370,7 @@ class Keys(unittest.TestCase):
         self.assertEqual(p.verify(self.signed, self.pubs['admin'], p.POLICY, self.d), self.msg)
         p.successor(None, self.msg, HOST, self.pubs['admin'])
 
-    def setup_ledger(self):
+    def setup_storage(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.d)))
         for name in ('CONFIG', 'STORE', 'RUN'):
             part = folder / name
@@ -350,11 +379,53 @@ class Keys(unittest.TestCase):
         # Use real signatures and files. Substitute root ownership and the namespace compiler.
         self.enterContext(patch.object(r, 'safe'))
         self.enterContext(patch.object(r, 'read', side_effect=lambda path: path.read_bytes()))
+
+    def setup_ledger(self):
+        self.setup_storage()
         plan = self.enterContext(patch.object(r, 'plan', return_value=p.normalize(dump())))
         r.write(r.CONFIG / 'identity.json', p.pack(dict(host=HOST, owner=self.pubs['admin'])))
         head = dict(host=HOST, revision=0, digest=p.ZERO, compiled=p.ZERO)
         r.write(r.STORE / 'head.json', p.pack(head))
         return plan
+
+    def test_enrollment_retries_only_pending_identity(self):
+        self.setup_storage()
+        head = r.STORE / 'head.json'
+        dest = r.CONFIG / 'identity.json'
+        replace = os.replace
+
+        for failed in (head, dest):
+            def interrupt(src, path):
+                if path == failed:
+                    raise OSError('disk full')
+                replace(src, path)
+
+            with patch.object(os, 'replace', side_effect=interrupt), self.assertRaisesRegex(OSError, 'disk full'):
+                r.enroll(self.pubs['admin'])
+            self.assertFalse(dest.exists())
+            pending = (r.CONFIG / 'enrolling.json').read_bytes()
+            with self.assertRaises(ValueError):
+                r.enroll(self.pubs['grant'])
+            self.assertEqual((r.CONFIG / 'enrolling.json').read_bytes(), pending)
+
+        initial = head.read_bytes()
+        head.write_bytes(p.pack(dict(p.parse(initial), revision=1)))
+        with self.assertRaises(ValueError):
+            r.enroll(self.pubs['admin'])
+        self.assertEqual(p.parse(head.read_bytes())['revision'], 1)
+        head.write_bytes(initial)
+        self.assertEqual(r.enroll(self.pubs['admin']), p.parse(pending))
+        self.assertFalse((r.CONFIG / 'enrolling.json').exists())
+        self.assertIsNone(r.committed())
+        with self.assertRaisesRegex(ValueError, 'already enrolled'):
+            r.enroll(self.pubs['admin'])
+
+    def test_missing_ledger_does_not_reset_enrollment(self):
+        self.setup_ledger()
+        (r.STORE / 'head.json').unlink()
+        with self.assertRaisesRegex(ValueError, 'already enrolled'):
+            r.enroll(self.pubs['admin'])
+        self.assertFalse((r.STORE / 'head.json').exists())
 
     def test_stage_ledger(self):
         self.setup_ledger()
@@ -433,6 +504,19 @@ class Keys(unittest.TestCase):
             with self.assertRaises(OSError):
                 r.write(dest,b'new')
         self.assertEqual(dest.read_bytes(), b'old')
+
+    def test_interrupted_first_stage_requires_exact_signed_retry(self):
+        self.setup_ledger()
+        body = p.pack(self.signed)
+        (r.CONFIG / 'next.json').write_bytes(body)
+        other = p.sign(dict(self.msg, rules=RULES+' '), self.d/'admin', p.POLICY)
+        with self.assertRaisesRegex(ValueError, 'interrupted first stage'):
+            r.committed()
+        with self.assertRaisesRegex(ValueError, 'interrupted first stage'):
+            r.stage(p.pack(other), True)
+        self.assertFalse(r.stage(body, False)['staged'])
+        self.assertTrue(r.stage(body, True)['staged'])
+        self.assertEqual(r.committed(), self.signed)
 
     def test_interrupted_pair_requires_exact_signed_retry(self):
         self.setup_ledger()

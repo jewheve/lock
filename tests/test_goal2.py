@@ -90,7 +90,7 @@ class Goal2(unittest.TestCase):
 
     def signer(self, args, answers):
         # The real CLI reads /dev/tty. Keep the scripted terminal private and
-        # capture only the command's ordinary stdout and stderr. No host keys.
+        # keep the operator's review separate from redirected command output.
         def attach_terminal():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
@@ -99,8 +99,12 @@ class Goal2(unittest.TestCase):
         try:
             packet = ('\n'.join(answers) + '\n').encode('ascii')
             self.assertEqual(os.write(master, packet), len(packet))
-            return sp.run([str(GUARD/'lock-guard'), *args], stdin=slave, capture_output=True,
-                          preexec_fn=attach_terminal, env=p.ENV, timeout=15)
+            result = sp.run([str(GUARD/'lock-guard'), *args], stdin=slave, capture_output=True,
+                            preexec_fn=attach_terminal, env=p.ENV, timeout=15)
+            os.set_blocking(master, False)
+            with os.fdopen(master, 'rb', buffering=0, closefd=False) as terminal:
+                self.review = terminal.read() or b''
+            return result
         finally:
             os.close(slave)
             os.close(master)
@@ -112,13 +116,23 @@ class Goal2(unittest.TestCase):
                               '--rules', GUARD/'guard.nft', '--key', self.admin,
                               '--grants', self.jobs.with_suffix('.pub'), '--out', dest], ['SIGN'])
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b'Policy digest ' + self.digest.encode() + b'\n')
+        review, prompt, _ = self.review.partition(b'Type SIGN')
+        self.assertTrue(prompt)
+        self.assertIn(b'chain outbound', review)
+        self.assertIn(b'guard_output', review)
         policy = p.verify(p.parse(dest.read_bytes()), self.public, p.POLICY, r.RUN)
         self.assertEqual(p.sha(p.pack(policy)), self.digest)
         job = self.challenge()
         result = self.signer(['approve', '--host', job['host'], '--policy', self.digest,
                               '--key', self.jobs], [p.b64(p.pack(job)), 'GRANT'])
         self.assertEqual(result.returncode, 0, result.stderr)
-        approval = dict(message=job, signature=result.stdout.splitlines()[-1].decode('ascii'))
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        review, prompt, _ = self.review.partition(b'Type GRANT')
+        self.assertTrue(prompt)
+        for field in ('path', 'ip', 'policy', 'host'):
+            self.assertIn(job[field].encode(), review)
+        approval = dict(message=job, signature=result.stdout.strip().decode('ascii'))
         self.assertEqual(self.request(approval)['status'], 'granted')
         self.net.grant.assert_called_once_with('udp', nf.lease_key(5001, '192.0.2.2', 18081), 20000)
 

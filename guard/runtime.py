@@ -45,6 +45,15 @@ def read(path, limit=p.MAX):
         return b
 
 
+def publish(temp, path):
+    os.replace(temp, path)
+    parent = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
 def write(path, data, *, mode=0o600):
     safe(path.parent, True)
     fd, temp = tempfile.mkstemp(dir=path.parent)
@@ -54,12 +63,7 @@ def write(path, data, *, mode=0o600):
             f.flush()
             os.fchmod(f.fileno(), mode)
             os.fsync(f.fileno())
-        os.replace(temp, path)
-        parent = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
+        publish(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
 
@@ -93,22 +97,39 @@ def prepare(worker_process=False):
     need(RUN.stat().st_mode & 0o077 == 0, 'runtime directory must be private')
 
 
-def identity():
-    v = p.parse(read(CONFIG / 'identity.json'))
+def _read_identity(path):
+    v = p.parse(read(path))
     p.fields(v, 'host owner')
     need(p.token(v['host'], 32), 'invalid installation id')
     return v['host'], p.keyline(v['owner'])
 
 
+def identity():
+    return _read_identity(CONFIG / 'identity.json')
+
+
 def enroll(pub):
     with locked('client.lock'):
         dest = CONFIG / 'identity.json'
-        need(not any(x.exists() for x in (dest, CONFIG / 'next.json', STORE / 'head.json')),
+        pending = CONFIG / 'enrolling.json'
+        head = STORE / 'head.json'
+        need(not any(os.path.lexists(x) for x in (dest, CONFIG / 'next.json', CONFIG / 'previous.json')),
              'already enrolled')
-        v = {'host': secrets.token_hex(16), 'owner': p.keyline(pub)}
-        write(dest, p.pack(v))
-        write(STORE / 'head.json', p.pack(dict(host=v['host'], revision=0, digest=p.ZERO, compiled=p.ZERO)))
-        return v
+        owner = p.keyline(pub)
+        # Only an unfinished enrollment can resume. A missing ledger on an
+        # enrolled host must never be interpreted as a new installation.
+        if os.path.lexists(pending):
+            host, expected = _read_identity(pending)
+            need(owner == expected, 'pending enrollment uses a different owner key')
+        else:
+            need(not os.path.lexists(head), 'existing revision record without identity')
+            host = secrets.token_hex(16)
+            write(pending, p.pack(dict(host=host, owner=owner)))
+        initial = p.pack(dict(host=host, revision=0, digest=p.ZERO, compiled=p.ZERO))
+        need(not os.path.lexists(head) or read(head) == initial, 'conflicting revision record')
+        write(head, initial)
+        publish(pending, dest)
+        return dict(host=host, owner=owner)
 
 
 def _signed_record(envelope):
@@ -125,10 +146,14 @@ def _ledger_entry(retry=None):
     p.fields(head, 'host revision digest compiled')
     need(head['host'] == host and type(head['revision']) is int and head['revision'] >= 0
          and p.token(head['digest'], 64) and p.token(head['compiled'], 64), 'invalid revision record')
+    package = CONFIG / 'next.json'
     if head['revision'] == 0:
-        need(head['digest'] == p.ZERO, 'invalid initial revision')
+        need(head['digest'] == head['compiled'] == p.ZERO, 'invalid initial revision')
+        if os.path.lexists(package):
+            need(retry is not None and read(package) == p.pack(retry),
+                 'interrupted first stage, retry the same signed package')
         return None
-    envelope = p.parse(read(CONFIG / 'next.json'))
+    envelope = p.parse(read(package))
     msg = _signed_record(envelope)
     # Only check/stage of the very same verified successor may finish a
     # write interrupted before head.json. Boot never consults the backup.
@@ -418,6 +443,25 @@ def execute(fd, argv, env, deadline):
     os.execve(fd, argv, env)
 
 
+def finish_job(proc, gate, envelope):
+    # A failed stop does not establish whether the unit is still running.
+    # Leave that decision to the worker's populated-cgroup check.
+    try:
+        gate.unlink(missing_ok=True)
+    except OSError as err:
+        print('Cannot remove launch gate.', repr(err), file=sys.stderr)
+    try:
+        if proc.poll() is None:
+            sp.run([CTL, 'stop', gate.name + '.service'], env=p.ENV, timeout=10, check=True)
+    except (OSError, sp.SubprocessError) as err:
+        print('Job stop unconfirmed.', repr(err), file=sys.stderr)
+    if envelope is not None:
+        try:
+            submit('release', envelope)
+        except Exception as err:
+            print('Early cleanup unconfirmed. Kernel timeout still required.', repr(err), file=sys.stderr)
+
+
 def run_job(args):
     status = submit('status')
     need(status['status'] == 'owned', 'guard unavailable')
@@ -488,14 +532,7 @@ def run_job(args):
         write(gate, p.pack(deadline), mode=0o644)
         return proc.wait(timeout=launch_budget(deadline) + 10)
     finally:
-        gate.unlink(missing_ok=True)
-        if proc.poll() is None:
-            sp.run([CTL, 'stop', tag + '.service'], env=p.ENV, timeout=10, check=False)
-        if envelope is not None:
-            try:
-                submit('release', envelope)
-            except Exception as e:
-                print('Early cleanup unconfirmed. Kernel timeout still required.', repr(e), file=sys.stderr)
+        finish_job(proc, gate, envelope)
 
 
 def wait_for_gate(payload):

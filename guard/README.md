@@ -118,6 +118,8 @@ sudo /usr/local/sbin/lock-guard identity
 
 Record the 32-digit hexadecimal `host` value on the owner's machine alongside the key fingerprint and machine identity. Enrollment deliberately rejects a second attempt. Never clone this identity onto another host. Installation and enrollment leave the live firewall unchanged.
 
+If first enrollment stops before publishing the identity, retry `enroll` with the same public key. The pending file preserves the host ID. The guard refuses a different key or conflicting history. If an identity already exists, check `identity` against your records. A missing ledger on an enrolled machine requires offline recovery.
+
 ## 4. Edit and sign native nftables rules
 
 Start from [guard.nft](guard.nft). The guard expects a single table whose declaration begins exactly with `table inet lock_guard {` and a regular chain named `outbound`. For example, these rules allow loopback and access to a printer.
@@ -199,7 +201,7 @@ read -r POLICY
 ./lock-guard approve --host "$HOST" --policy "$POLICY" --key "$HOME/.ssh/lock-jobs"
 ```
 
-Review the fields and return only the signature within 150 seconds. The worker consumes the approval before modifying the set. If the outcome is unclear, investigate before making another request. The signing machine opens no general session and keeps its passphrase local.
+Review the fields and return only the signature within 150 seconds. Both `sign` and `approve` display the review and confirmation on the controlling terminal even when stdout is redirected. Standard output contains only the policy digest line or the job signature. The worker consumes the approval before modifying the set. If the outcome is unclear, investigate before making another request. The signing machine opens no general session and keeps its passphrase local.
 
 The worker inserts the cgroup ID, destination address and port into a timed kernel set for TCP or UDP. It computes a conservative launch deadline using the boot clock sampled before insertion and the smaller of the requested duration and the kernel readback. The worker, client and waiting process check this deadline. A scheduling delay between the final check and exec is still possible. The kernel enforces the actual packet deadline. Packets that rely on a grant need a matching set element even on an established connection. The owner's general allow rules continue to apply after a grant expires.
 
@@ -257,6 +259,7 @@ For normal removal, sign and stage a disable revision, complete that boot and co
 | `/usr/local/sbin/lock-guard` and `/usr/local/lib/lock-guard/` | Symlink, executable, modules and engine |
 | `/etc/systemd/system/lock-guard{.socket,.service,-boot.service}` | Three system units |
 | `/etc/lock-guard/identity.json` and `/etc/lock-guard/next.json` | Enrollment identity and next-boot package |
+| `/etc/lock-guard/enrolling.json` | Pending identity during first enrollment only. Published as `identity.json` after the initial ledger is durable. |
 | `/etc/lock-guard/previous.json` | Last signed predecessor retained for interrupted staging only |
 | `/var/lib/lock-guard/head.json` | Revision number and digests of the message and compiled policy |
 | `/run/lock-guard/` and `/run/lock-guard-ready/` | Boot state, worker receipts, consumed approvals and job launch gates |
