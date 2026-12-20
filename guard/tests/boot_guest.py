@@ -123,11 +123,35 @@ def check_paths():
 
 def approved_job(status):
     # Drive the installed client through its real controlling terminal.
-    argv = ['/usr/bin/python3', '-IS', '-c', CLIENT, '8080']
+    checkpoint = Path('/run/test2-resume')
+    need(not checkpoint.exists(), 'unexpected test checkpoint')
+    # Bracket the concurrent probes with two successful deliveries. A dead
+    # listener or an expired grant must never look like a sibling denial.
+    workload = """
+import os, subprocess, sys, time
+if os.getuid() != 1200:
+    sys.exit(1)
+def request(port):
+    return subprocess.check_output([sys.executable, '-IS', '-c', sys.argv[1], str(port)],
+                                   timeout=10).strip()
+if request(8080) != b'REACHED' or request(443) != b'DENIED':
+    sys.exit(2)
+print('LEASE ACTIVE', flush=True)
+for _ in range(400):
+    if os.path.exists('/run/test2-resume'):
+        break
+    time.sleep(0.1)
+else:
+    sys.exit(3)
+if request(8080) != b'REACHED':
+    sys.exit(4)
+print('REACHED', flush=True)
+"""
+    argv = ['/usr/bin/python3', '-IS', '-c', workload, CLIENT]
     pid, fd = pty.fork()
     if pid == 0:
         os.execve(GUARD, [GUARD, 'run', '--user', 'labuser', '--ip', TARGET, '--port',
-                          '8080', '--seconds', '30', '--', *argv], p.ENV)
+                          '8080', '--seconds', '60', '--', *argv], p.ENV)
     try:
         output = b''
         while b'Paste signature only > ' not in output:
@@ -139,7 +163,7 @@ def approved_job(status):
         expected = [os.path.realpath(argv[0]), *argv[1:]]
         need(msg['argv'] == expected and msg['executable'] == p.sha(Path(expected[0]).read_bytes())
              and (msg['uid'], msg['gid'], msg['ip'], msg['port'], msg['proto'], msg['seconds'])
-             == (1200, 1200, TARGET, 8080, 'tcp', 30)
+             == (1200, 1200, TARGET, 8080, 'tcp', 60)
              and all(msg[k] == status[k] for k in ('boot', 'host', 'policy')), 'unexpected challenge')
         sig = p.sign(msg, Path('jobs'), p.JOB)['signature']
         os.write(fd, (sig + '\n').encode())
@@ -155,11 +179,15 @@ def approved_job(status):
             if not chunk:
                 break
             output += chunk
-        need(os.waitpid(pid, 0)[1] == 0 and b'REACHED' in output.splitlines()
+            if b'LEASE ACTIVE' in output.splitlines() and not checkpoint.exists():
+                check_paths()
+                checkpoint.touch(exist_ok=False)
+        need(os.waitpid(pid, 0)[1] == 0 and checkpoint.exists() and b'REACHED' in output.splitlines()
              and b'cleanup unconfirmed' not in output, 'signed job or cleanup failed')
     finally:
         os.close(fd)
-    print('PASS signed job executed as UID 1200 and received the peer response')
+        checkpoint.unlink(missing_ok=True)
+    print('PASS signed child twice on 8080, wrong port denied, sibling UID 1200 and root denied during grant')
 
 
 def exercise():
@@ -195,6 +223,16 @@ def exercise():
         server.wait(timeout=5)
     guard('stage', 'disable')
     need(guard('status') == status, 'staged disable affected current boot')
+    # End the isolated VM trial with a planned owner shutdown. Status and a
+    # fresh client must refuse service without implicitly reopening the socket.
+    run('systemctl', 'stop', 'lock-guard.socket')
+    request = [GUARD, 'run', '--user', 'labuser', '--ip', TARGET, '--port', '8080',
+               '--seconds', '30', '--', '/usr/bin/true']
+    for command in ([GUARD, 'status'], request):
+        result = sp.run(command, capture_output=True, env=p.ENV, timeout=15)
+        need(result.returncode == 1 and b'owner socket inactive' in result.stderr and
+             not active('lock-guard.socket'), 'missing owner did not stop client')
+    print('PASS status and new job refused after owner shutdown, socket stayed inactive')
     NEXT.rename('saved-next')
     print('PASS disable staged, live policy unchanged')
 

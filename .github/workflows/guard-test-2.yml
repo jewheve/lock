@@ -4,6 +4,8 @@ on:
     branches: [test-2]
     paths:
       - 'guard/**'
+      - '!guard/*.md'
+      - '!guard/SHA256SUMS'
       - '.github/workflows/guard-test-2.yml'
 
 permissions:
