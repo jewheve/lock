@@ -4,6 +4,23 @@ The features below are proposals. The [sandbox guide](README.md#try-the-sandbox)
 
 Support for graphical applications in `sandbox` will remain **Wayland only**. X11 support is outside the scope of `lock`.
 
+## Isolated Wayland sessions
+
+Keep display access off by default. Today, [`-w` / `--wayland`](README.md#try-the-sandbox) shares the selected Wayland socket with the application. The planned isolated mode will create a private display for each job.
+
+Run each component in a separate `sandbox` with its own mount and PID namespaces and seccomp policy. Keep the four commands independently runnable. A trusted supervisor should start them as one job and pass only the descriptors each needs. Use standard Wayland and RFB over local Unix sockets.
+
+| Component | Access required |
+| --- | --- |
+| Application | A restricted Wayland connection to the job's compositor. Deny screen capture and virtual input control. |
+| Headless Sway | A private display with XWayland disabled. Keep its IPC socket inside its sandbox. |
+| WayVNC | A preconnected Wayland descriptor for capture and input, plus a local Unix socket for one viewer. Keep its control socket private and block `connect()` after setup. |
+| Viewer such as `gvncviewer` | The job's RFB connection. Only the viewer may connect to the host Wayland session. |
+
+RFB can carry clipboard text in both directions. Before enabling this mode, enforce a channel limited to display and input, and prevent the viewer from reading the host clipboard even when focused. If a required restriction is unavailable, refuse the launch. Never fall back to the host display.
+
+**Acceptance tests** should verify rendering and focused input across two concurrent jobs. Confirm that clipboard and file transfers fail in both directions and that Sway and WayVNC cannot reach each other's control sockets. Stop each component and the supervisor in turn. Verify that the whole job exits, its sockets disappear and the other job keeps running.
+
 ## Reducing host exposure
 
 Apply the [sandbox design principles](ARCHITECTURE.md#sandbox-design-principles) to the files the launcher reads from the host and the resources it exposes to the job.
