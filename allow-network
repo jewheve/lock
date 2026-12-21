@@ -44,6 +44,8 @@ def check_sandbox(args):
         program = program[1:]
     if not program or not program[0]:
         parser.error('provide a sandbox program after the launcher options')
+    if program[0] == 'allow-network' and not getattr(options, 'exec_file', False):
+        parser.error('nested allow-network request: specify the program to run inside sandbox')
 
 
 def request(argv):

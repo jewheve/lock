@@ -15,10 +15,14 @@ from nf import need
 
 
 def ask(text):
-    with open('/dev/tty', 'w', encoding='ascii') as out:
-        print(text, end='', file=out, flush=True)
-    with open('/dev/tty', encoding='ascii') as inp:
-        return inp.readline(32768).strip()
+    try:
+        with open('/dev/tty', 'w', encoding='ascii') as out:
+            print(text, end='', file=out, flush=True)
+        with open('/dev/tty', encoding='ascii') as inp:
+            return inp.readline(32768).strip()
+    except KeyboardInterrupt:
+        print('\nlock-guard signing cancelled', file=sys.stderr)
+        sys.exit(130)
 
 
 def pretty(doc):
@@ -123,9 +127,11 @@ def cli(argv):
     if a.command == 'enroll':
         output(r.enroll(file(a.public).decode()))
     elif a.command == 'identity':
-        host, owner = r.identity()
+        # Read one consistent snapshot of the enrollment and staged revision.
+        with r.locked('client.lock', timeout=30):
+            host, owner = r.identity()
+            pending = r.committed()
         info = {'host': host, 'owner': owner}
-        pending = r.committed()
         if pending:
             msg = pending['message']
             info.update(revision=msg['revision'], digest=p.sha(p.pack(msg)), action=msg['action'])

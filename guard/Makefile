@@ -8,14 +8,18 @@ UNITS = $(DESTDIR)/etc/systemd/system
 
 install:
 	@test ! -e "$(DESTDIR)/run/allow-network/guard" || { echo "Retire the previous firewall installation before replacing allow-network" >&2; exit 1; }
-	@test ! -e "$(SBIN)/lock-guard" || test "$$(readlink "$(SBIN)/lock-guard")" = /usr/local/lib/lock-guard/lock-guard
-	install -d -m 0755 $(LIB) $(SBIN) $(BIN) $(UNITS)
-	install -d -m 0700 $(DESTDIR)/etc/lock-guard $(DESTDIR)/var/lib/lock-guard
-	install -m 0755 ../allow-network $(BIN)/allow-network
-	install -m 0755 lock-guard $(LIB)/lock-guard
-	install -m 0644 nf.py runtime.py policy.py engine.nft $(LIB)/
-	install -m 0644 systemd/lock-guard.socket systemd/lock-guard.service systemd/lock-guard-boot.service $(UNITS)/
-	ln -sfn /usr/local/lib/lock-guard/lock-guard $(SBIN)/lock-guard
+	@link="$(SBIN)/lock-guard"; \
+	if test -e "$$link" || test -L "$$link"; then \
+		test "$$(readlink "$$link")" = /usr/local/lib/lock-guard/lock-guard || \
+			{ echo "Refusing to replace $$link" >&2; exit 1; }; \
+	fi
+	install -d -m 0755 "$(LIB)" "$(SBIN)" "$(BIN)" "$(UNITS)"
+	install -d -m 0700 "$(DESTDIR)/etc/lock-guard" "$(DESTDIR)/var/lib/lock-guard"
+	install -m 0755 ../allow-network "$(BIN)/allow-network"
+	install -m 0755 lock-guard "$(LIB)/lock-guard"
+	install -m 0644 nf.py runtime.py policy.py engine.nft "$(LIB)/"
+	install -m 0644 systemd/lock-guard.socket systemd/lock-guard.service systemd/lock-guard-boot.service "$(UNITS)/"
+	ln -sfn /usr/local/lib/lock-guard/lock-guard "$(SBIN)/lock-guard"
 
 test:
 	$(CC) -std=gnu11 -Wall -Werror -fsyntax-only tests/check_uapi.c

@@ -366,10 +366,13 @@ class Scope(unittest.TestCase):
         self.assertNotIn('Install', sock)
 
     def test_stage_install(self):
-        with tempfile.TemporaryDirectory(dir=BASE) as d:
-            sp.run(['/usr/bin/make', '-C', BASE, 'DESTDIR='+d, 'install'],
-                   stdout=sp.PIPE, stderr=sp.PIPE, check=True, env=dict(p.ENV, TMPDIR=d))
+        with tempfile.TemporaryDirectory(dir=BASE, suffix=' stage') as d:
             dest = Path(d)
+            for _ in range(2):
+                sp.run(['/usr/bin/make', '-C', BASE, 'DESTDIR='+d, 'install'],
+                       capture_output=True, check=True, env=dict(p.ENV, TMPDIR=d))
+                self.assertEqual(os.readlink(dest/'usr/local/sbin/lock-guard'),
+                                 '/usr/local/lib/lock-guard/lock-guard')
             installed = dest / 'usr/local/lib/lock-guard/lock-guard'
             self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
             self.assertEqual((dest/'etc/lock-guard').stat().st_mode & 0o777, 0o700)
@@ -379,6 +382,18 @@ class Scope(unittest.TestCase):
             client = dest/'usr/local/bin/allow-network'
             self.assertEqual(client.read_bytes(), (BASE.parent/'allow-network').read_bytes())
             self.assertIn(b'--preview', sp.check_output([str(client), '--help'], env=p.ENV))
+
+    def test_install_preserves_unrelated_dangling_symlink(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as d:
+            link = Path(d)/'usr/local/sbin/lock-guard'
+            link.parent.mkdir(parents=True)
+            link.symlink_to('missing-program')
+            result = sp.run(['/usr/bin/make', '-C', BASE, 'DESTDIR='+d, 'install'],
+                            capture_output=True, env=dict(p.ENV, TMPDIR=d))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'Refusing to replace', result.stderr)
+            self.assertEqual(os.readlink(link), 'missing-program')
+            self.assertFalse((Path(d)/'usr/local/bin/allow-network').exists())
 
     def test_install_preserves_client_needed_by_old_running_installation(self):
         with tempfile.TemporaryDirectory(dir=BASE) as d:
@@ -636,6 +651,29 @@ class Keys(unittest.TestCase):
         r.write(r.CONFIG / 'next.json', body)
         with self.assertRaisesRegex(ValueError, 'rollback'):
             r.committed()
+
+    def test_identity_waits_for_stage_to_publish_head(self):
+        self.setup_ledger()
+        head = r.STORE / 'head.json'
+        initial = head.read_bytes()
+        staged = r.stage(p.pack(self.signed), True)
+        committed = head.read_bytes()
+        # Stage has replaced next.json but has not yet committed head.json.
+        holder = self.enterContext((r.RUN / 'client.lock').open('w'))
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        r.write(head, initial)
+
+        def finish_stage(_):
+            r.write(head, committed)
+            holder.close()
+
+        with patch.object(r, 'time', wraps=time) as clock, \
+                patch.object(r, 'prepare'), redirect_stdout(io.StringIO()) as output:
+            clock.sleep.side_effect = finish_stage
+            cli(['identity'])
+        clock.sleep.assert_called_once()
+        self.assertEqual(p.parse(output.getvalue()), dict(host=HOST, owner=self.pubs['admin'],
+                         revision=1, digest=staged['digest'], action='apply'))
 
     def change_engine(self):
         engine = r.CONFIG / 'engine.nft'

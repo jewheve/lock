@@ -6,6 +6,7 @@ See tests/GOAL2.md for the separate packet and ownership experiments.
 import fcntl
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess as sp
 import sys
@@ -140,6 +141,31 @@ class Goal2(unittest.TestCase):
         approval = dict(message=job, signature=result.stdout.strip().decode('ascii'))
         self.assertEqual(self.request(approval)['status'], 'granted')
         self.net.grant.assert_called_once_with('udp', nf.lease_key(5001, '192.0.2.2', 18081), 20000)
+
+    @unittest.skipIf(os.geteuid() == 0, 'the signer requires an ordinary account')
+    def test_cli_ctrl_c_at_signer_prompt(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        command = [GUARD/'lock-guard', 'approve', '--host', 'a'*32, '--policy', self.digest,
+                   '--key', self.jobs]
+        with sp.Popen(command, stdin=slave, stdout=sp.PIPE, stderr=sp.PIPE, env=p.ENV,
+                      start_new_session=True,
+                      preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) as proc:
+            try:
+                # Only the prompt goes to the terminal. Wait for it before sending Ctrl+C.
+                poll = select.poll()
+                poll.register(master, select.POLLIN)
+                self.assertTrue(poll.poll(5000), 'missing challenge prompt')
+                os.write(master, b'\x03')
+                out, err = proc.communicate(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertEqual(proc.returncode, 130, err)
+        self.assertEqual(out, b'')
+        self.assertIn(b'cancelled', err)
+        self.assertNotIn(b'Traceback', err)
 
     @unittest.skipIf(os.geteuid() == 0, 'the signer requires an ordinary account')
     def test_cli_preserves_signer_failure_with_inherited_sigchld_ignore(self):

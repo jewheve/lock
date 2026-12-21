@@ -154,7 +154,7 @@ sudo /usr/local/sbin/lock-guard stage ./policy-1.json
 sudo /usr/local/sbin/lock-guard identity
 ```
 
-`check` verifies the signature and revision and tests compilation and ownership acquisition in an isolated network namespace. The host firewall stays unchanged. `stage` repeats these checks and records the package for the next boot. Compare `digest` with the signer's record. `check` accepts only the next revision. After staging, use `identity` to inspect the recorded revision.
+`check` verifies the signature and revision and tests compilation and ownership acquisition in an isolated network namespace. The host firewall stays unchanged. `stage` repeats these checks and records the package for the next boot. Compare `digest` with the signer's record. `check` accepts only the next revision. After staging, use `identity` to inspect the recorded revision. It waits up to 30 seconds for the client lock so it can read the policy and revision record together. If that wait times out, repeat `identity` after the current operation finishes.
 
 ## 5. Test boot and verify ownership
 

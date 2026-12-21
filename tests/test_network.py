@@ -68,6 +68,8 @@ class Requests(unittest.TestCase):
         for tail, message in [
                 ([], 'provide a sandbox program'),
                 (['--file', 'input', '--'], 'provide a sandbox program'),
+                (['--seconds', '20', 'allow-network', '--help'], 'nested allow-network'),
+                (['--', 'allow-network'], 'nested allow-network'),
                 (['--file', 'input'] * 8 + ['--file-as', 'more', '/work/doc', 'true'], 'maximum 8'),
                 (['--network=offline', 'true'], 'duplicate option --network'),
                 (['--seconds', '2', '--seconds=3', 'true'], 'duplicate option --seconds'),
@@ -88,6 +90,10 @@ class Requests(unittest.TestCase):
             with self.subTest(separator=separator), redirect_stdout(io.StringIO()) as output:
                 self.main(['--preview', *ENDPOINT, '--', *command])
                 self.assertEqual(json.loads(output.getvalue())['argv'], command)
+        command = [BOX, '--network', 'host', '--exec-file', 'allow-network', '--help']
+        with redirect_stdout(io.StringIO()) as output:
+            self.main(['--preview', *ENDPOINT, '--', *command])
+            self.assertEqual(json.loads(output.getvalue())['argv'], command)
         self.exec.assert_not_called()
         self.access.assert_not_called()
 
