@@ -1,5 +1,21 @@
 # Test 2 validation record
 
+## Independent capture of TCP data at expiry
+
+21 December 2026 · [Tested revision](https://github.com/jewheve/lock/commit/e18224c8d72c69e37a2d3eadfad6d48bb3896e8b583008694432d0e395e38072) · [Guest log](https://github.com/jewheve/lock/actions/runs/50761440958/job/156641568136) · [Isolated labs](https://github.com/jewheve/lock/actions/runs/50761440958/job/156641567616) · [Regression tests](https://github.com/jewheve/lock/actions/runs/50761441078)
+
+The disconnected Debian 13 guest completed four boots on Linux `6.12.117+deb13-amd64` with systemd 257.13, nftables 1.1.3 and tcpdump 4.99.5. In the boot 1 namespace lab, the receiving application and a separate capture on the peer link agreed.
+
+| TCP data on the peer link | Observation |
+| --- | --- |
+| Outbound connection to port 18080 during the grant | One `X` byte arrived. |
+| Same connection after expiry | No `Y` byte arrived during observation. |
+| Two inbound connections, one opened before activation and one after | Each received an `X` reply after expiry, confirming that observation continued. |
+
+The capture matched three TCP data markers. The two UDP checks matched 12 and 5 markers. All three reported zero kernel capture drops. A local QEMU TCG run with a separately built Debian 13 guest on Linux `6.12.122+deb13-amd64` reproduced these counts and all four boot outcomes. The signed policy digests were `f948a9844a860f0915d57d63a40995231887b6d675efcc8b12e8905c02457b35` on GitHub and `9425137084d3d53d329b619e89e4a3b6f5cbf87c83bd057fce80a9d50b2ecf88` locally.
+
+Codex reviewed both runs. The regression workflow recorded 150 passes and one skip for an inactive Python shadow stack. The TCP capture covers the synthetic namespace test. Real SSH sessions and capture of the installed signed TCP job remain open.
+
 ## Launcher cancellation before and after approval
 
 20 December 2026 · [Tested revision](https://github.com/jewheve/lock/commit/123b6a2989636b644e5669772c5fb715d664965c5fbac387ed9073f6bf9dc7d5) · [Guest log](https://github.com/jewheve/lock/actions/runs/50660581129/job/156322219265) · [Isolated labs](https://github.com/jewheve/lock/actions/runs/50660581129/job/156322219075) · [Regression tests](https://github.com/jewheve/lock/actions/runs/50660581161)
@@ -99,7 +115,7 @@ The final trial passed 49 guard tests and the C header assertions both locally a
 | A and B | Offline regression, staging, isolated native compilation and round trip | Repeat against the exact target build and its negative cases. |
 | C | Direct ownership behavior passed on the hosted VM | Retain the log and have a second reviewer reproduce it on the target. |
 | D | Worker exit, idle, reload, manager re-exec and launcher cancellation | Exercise interruption of the worker itself during admission. |
-| E | IPv4 TCP and UDP, receiving-side UDP captures, controlled forwarding, root denial and IPv6 denial including `::1` | Test IPv4 SSH and alternate IPv4 loopback and LAN policies. Verify TCP with independent capture. |
+| E | IPv4 TCP and UDP, receiving-side UDP and TCP expiry captures, controlled forwarding, root denial and IPv6 denial including `::1` | Test IPv4 SSH and alternate IPv4 loopback and LAN policies. Capture the installed signed TCP job independently. |
 | F | Overlapping grants for one UID, interruption before approval, sandbox cancellation after approval and packet expiry checks | Exercise simultaneous submission and replay on an installed system. |
 | G | Missing package, networkd dependency and signed disable | Verify the boot chain, external signer, offline recovery, anti-rollback state and mandatory controls on privileged processes. |
 | H | Hosted Linux VMs and a Debian guest | Validate actual VM and firewall managers on a physical test host. Record separate SELinux and AppArmor results. |
