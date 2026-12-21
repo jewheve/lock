@@ -33,10 +33,10 @@ EXAMPLES = """Offline by default. Host mode shares the host's IPv4 network, incl
   sandbox --file-as "my notes.txt" /work/docs/notes.txt wc -l /work/docs/notes.txt
   sandbox --exec-file ./my-tool --version
   sandbox --network host allow-network --ip 10.0.0.20 --port 22 -- ssh -T user@10.0.0.20 id
-  sandbox --gui chromium --ozone-platform=wayland
-Requires non-setuid bwrap and libseccomp. No GUI by default, no host stdin,
-raw output if redirected. --gui intentionally
-exposes Wayland and more kernel interfaces and needs Landlock ABI 6.
+  sandbox -w chromium --ozone-platform=wayland
+Requires non-setuid bwrap and libseccomp. No display access by default.
+No host stdin. Redirected output is raw. --wayland exposes the Wayland socket
+and more kernel interfaces and requires Landlock ABI 6 or newer.
 Never retry an incompatible browser with its internal sandbox disabled."""
 # Check the actual execution environment before passing control to the app.
 # Never rely on assert (it is removable with python -O).
@@ -91,7 +91,7 @@ import ctypes as C, os, sys
 l = C.CDLL(None,use_errno=True)
 def need(ok):
     if not ok:
-        sys.exit('sandbox: GUI requires Landlock ABI 6 and an enforced IPC scope')
+        sys.exit('sandbox: --wayland requires Landlock ABI 6 and an enforced IPC scope')
 need(l.syscall(444,0,0,1)>=6)
 attr=(C.c_uint64*3)(0,0,3)
 fd=l.syscall(444,C.byref(attr),C.sizeof(attr),0)
@@ -645,7 +645,8 @@ def main():
     parser.add_argument('--check',action='store_true')
     parser.add_argument('--network', choices=('offline', 'loopback', 'host'), action=Once,
                         help='default offline, private IPv4 loopback, or shared host IPv4')
-    parser.add_argument('--gui',action='store_true',help='Wayland only, experimental')
+    parser.add_argument('-w','--wayland',action='store_true',
+                        help='allow the program to use Wayland (experimental)')
     parser.add_argument('--file',action='append',default=[],type=default_input,
                         help='snapshot a file at /in/BASENAME')
     parser.add_argument('--file-as',dest='file',action='append',nargs=2,metavar=('FILE','DEST'),
@@ -663,7 +664,7 @@ def main():
         o.seconds = 120
     check(1<=o.seconds<=3600,'time must be 1..3600 seconds')
     if o.check:
-        check(not(o.cmd or o.gui or o.file or o.bundle is not None or o.exec_file or o.network),
+        check(not(o.cmd or o.wayland or o.file or o.bundle is not None or o.exec_file or o.network),
               'use --check alone')
         os.environ['SANDBOX_CANARY']='must not appear inside'
         return run(['/usr/bin/python3','-IS','-c',PROBE],[],o.seconds)
@@ -678,11 +679,11 @@ def main():
     if not o.exec_file and o.cmd[0]=='allow-network':
         # Compose outside-in. No privileged program is run by a sandboxed child.
         check(network == 'host', 'use sandbox --network host allow-network to request a grant')
-        check(not(o.gui or o.file or o.bundle is not None or o.seconds!=120),
+        check(not(o.wayland or o.file or o.bundle is not None or o.seconds!=120),
               'use allow-network OPTIONS -- sandbox --network host OPTIONS PROGRAM')
         path='/usr/local/bin/allow-network'
         os.execv(path,[path,'--boxed',*o.cmd[1:]])
-    return run(o.cmd,o.file,o.seconds,o.gui,o.bundle,o.exec_file,network)
+    return run(o.cmd,o.file,o.seconds,o.wayland,o.bundle,o.exec_file,network)
 
 if __name__=='__main__':
     try:

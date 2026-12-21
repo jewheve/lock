@@ -239,6 +239,16 @@ with socket.socket() as server:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b'--seconds 1 --seconds=2\n')
 
+    def test_wayland_access_requires_a_launcher_option(self):
+        with patch.dict(os.environ, WAYLAND_DISPLAY='invalid'):
+            for flag in ('-w', '--wayland'):
+                with self.subTest(flag=flag):
+                    self.assert_refused(b'expected wayland-N', flag, 'true')
+                    self.assert_refused(b'use --check alone', '--check', flag)
+            result = launch('echo', '-w', '--wayland')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b'-w --wayland\n')
+
     def assert_filter_refused(self, gui, network):
         box = runpy.run_path(str(SANDBOX))
         argv, fds = box['build'](['/usr/bin/echo', 'unexpected'], [])

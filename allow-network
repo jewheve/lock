@@ -29,7 +29,7 @@ def check_sandbox(args):
     parser.add_argument('--network', action=Once)
     parser.add_argument('--seconds', action=Once, type=int)
     parser.add_argument('--bundle', action=Once)
-    parser.add_argument('--gui', action='store_true')
+    parser.add_argument('-w', '--wayland', action='store_true')
     parser.add_argument('--exec-file', action='store_true')
     parser.add_argument('--file', action='append')
     parser.add_argument('--file-as', dest='file', action='append', nargs=2)

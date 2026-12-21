@@ -97,6 +97,15 @@ class Requests(unittest.TestCase):
         self.exec.assert_not_called()
         self.access.assert_not_called()
 
+    def test_wayland_options_survive_sandbox_preflight(self):
+        for flag in ('-w', '--wayland'):
+            command = [BOX, '--network', 'host', flag, 'chromium']
+            with self.subTest(flag=flag), redirect_stdout(io.StringIO()) as output:
+                self.main(['--preview', *ENDPOINT, '--', *command])
+                self.assertEqual(json.loads(output.getvalue())['argv'], command)
+        self.exec.assert_not_called()
+        self.access.assert_not_called()
+
     def test_explicit_network_and_directory(self):
         for opt in ([], ['--network', 'loopback'], ['--network=offline']):
             self.refuse([*ENDPOINT, 'sandbox', *opt, 'true'], 'sandbox --network host')
