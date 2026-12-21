@@ -2,6 +2,8 @@
 
 The features below are proposals. The [sandbox guide](README.md#try-the-sandbox) and [guard guide](guard/README.md) describe what works today.
 
+Support for graphical applications in `sandbox` will remain **Wayland only**. X11 support is outside the scope of `lock`.
+
 ## Reducing host exposure
 
 Apply the [sandbox design principles](ARCHITECTURE.md#sandbox-design-principles) to the files the launcher reads from the host and the resources it exposes to the job.

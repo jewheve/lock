@@ -28,6 +28,8 @@ If the final launch fails, `sandbox` names the program and returns 127 for a mis
 
 The sandbox needs x86-64 or AArch64 Linux, merged `/usr`, user namespaces, `openat2`, `/usr/bin/python3`, non-setuid Bubblewrap at `/usr/bin/bwrap` and `libseccomp.so.2`.
 
+For graphical applications, the experimental `sandbox --gui` mode supports **Wayland only** and requires Landlock ABI 6 or newer. X11 is unsupported.
+
 When testing in a container, use an init process that [reaps exited children](https://github.com/containers/bubblewrap/issues/587), such as Docker's `--init`. Otherwise, repeated runs can leave defunct processes that count toward the user's process limit.
 
 ### Share selected files
@@ -69,7 +71,7 @@ Only host mode imports the host's IPv4 DNS servers and CA bundle when available.
 - The default time limit is 120 seconds. Set it with `--seconds` (1–3,600). Time spent waiting for an output pipe to drain counts toward this limit. Timeouts return 124.
 - Combined output is limited to 16 MiB. Treat redirected output as untrusted.
 - Standard input is `/dev/null`. The CLI has a private home and temporary storage. Its 1 GiB address-space limit applies to each process. For a limit across the whole job, use a [cgroup v2 memory limit](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files) and verify it on the host.
-- `--gui` requires Wayland and Landlock ABI 6 or newer. It exposes procfs and a Wayland peer that can pass file descriptors. Prefer the CLI for untrusted documents. Keep browser sandboxing enabled.
+- `--gui` exposes procfs and a Wayland peer that can pass file descriptors. Prefer the CLI for untrusted documents. Keep browser sandboxing enabled.
 - `--bundle` exposes a live, read-only vendor directory under `/opt`.
 
 </details>
