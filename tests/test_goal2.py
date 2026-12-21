@@ -133,6 +133,8 @@ class Goal2(unittest.TestCase):
         self.assertEqual(len(result.stdout.splitlines()), 1)
         review, prompt, _ = self.review.partition(b'Type GRANT')
         self.assertTrue(prompt)
+        self.assertIn(b'UDP 192.0.2.2:18081 for 20 seconds', review)
+        self.assertIn(b'initial executable', review)
         for field in ('path', 'ip', 'policy', 'host'):
             self.assertIn(job[field].encode(), review)
         approval = dict(message=job, signature=result.stdout.strip().decode('ascii'))

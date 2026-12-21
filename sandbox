@@ -98,6 +98,16 @@ fd=l.syscall(444,C.byref(attr),C.sizeof(attr),0)
 need(fd>=0 and l.syscall(446,fd,0)==0)
 os.close(fd)
 """
+EXEC_BOOT = r"""
+try:
+    os.execvp(sys.argv[1],sys.argv[1:])
+except OSError as exc:
+    name = ascii(sys.argv[1])
+    if len(name) > 200:
+        name = name[:196] + '...' + name[-1]
+    print(f'sandbox: cannot execute {name}: {exc.strerror}', file=sys.stderr)
+    sys.exit(127 if exc.errno == errno.ENOENT else 126)
+"""
 # Positive list. No ptrace, io_uring,
 # module loading, BPF, mount operations, keyrings or userfaultfd.
 ALLOW = """
@@ -458,7 +468,7 @@ def construct(command, files, gui, bundle, exec_file, fds, network):
                   '--setenv','QT_QPA_PLATFORM','wayland','--setenv','LANG','C.UTF-8'])
         if os.path.isdir('/etc/fonts'):
             a.extend(['--ro-bind','/etc/fonts','/etc/fonts'])
-    bootstrap=CHECK_BOOT+(GUI_BOOT if gui else '')+'\nos.execvp(sys.argv[1],sys.argv[1:])'
+    bootstrap=CHECK_BOOT+(GUI_BOOT if gui else '')+EXEC_BOOT
     command=['/usr/bin/python3','-IS','-c',bootstrap,str(int(gui)),str(uid),str(gid),
              str(int(network == 'offline')),*command]
     fds.append(seccomp(gui,network))
@@ -663,10 +673,12 @@ def main():
     if not o.cmd:
         parser.print_help()
         return 2
-    if o.cmd[0]=='allow-network':
+    if not o.cmd[0]:
+        parser.error('expected a nonempty program name')
+    if not o.exec_file and o.cmd[0]=='allow-network':
         # Compose outside-in. No privileged program is run by a sandboxed child.
         check(network == 'host', 'use sandbox --network host allow-network to request a grant')
-        check(not(o.gui or o.file or o.bundle is not None or o.exec_file or o.seconds!=120),
+        check(not(o.gui or o.file or o.bundle is not None or o.seconds!=120),
               'use allow-network OPTIONS -- sandbox --network host OPTIONS PROGRAM')
         path='/usr/local/bin/allow-network'
         os.execv(path,[path,'--boxed',*o.cmd[1:]])

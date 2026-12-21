@@ -69,11 +69,32 @@ def write(path, data, *, mode=0o600):
         Path(temp).unlink(missing_ok=True)
 
 
+class LockTimeout(TimeoutError):
+    """The client could not acquire the lock to submit its request."""
+
+
 @contextmanager
-def locked(name):
+def locked(name, *, timeout=None, check=None):
     fd = os.open(RUN / name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if timeout is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            # A signal handler that only records cancellation cannot break
+            # a blocking flock. Retry until cancelled or the deadline passes.
+            deadline = time.monotonic() + timeout
+            while True:
+                if check is not None:
+                    check()
+                if time.monotonic() >= deadline:
+                    raise LockTimeout('timeout waiting for ' + name)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.05)
+            if check is not None:
+                check()
         yield
     finally:
         os.close(fd)
@@ -383,12 +404,16 @@ def worker():
         write(RUN / 'reply', p.pack({'id': req['id'], 'result': result}))
 
 
-def submit(op, approval=None):
-    with locked('client.lock'):
+def submit(op, approval=None, *, check=None):
+    # Bound waits for job requests, including cleanup after cancellation.
+    timeout = 30 if check is not None or op in ('grant', 'release') else None
+    with locked('client.lock', timeout=timeout, check=check):
         if op != 'install':
             need((RUN / 'state.json').exists(), 'no verified guard, no automatic activation')
-            check = sp.run([CTL, 'is-active', '--quiet', 'lock-guard.socket'], timeout=5, env=p.ENV)
-            need(check.returncode == 0, 'owner socket inactive or unverifiable, refusing request')
+            active = sp.run([CTL, 'is-active', '--quiet', 'lock-guard.socket'], timeout=5, env=p.ENV)
+            if check is not None:
+                check()
+            need(active.returncode == 0, 'owner socket inactive or unverifiable, refusing request')
         request, reply = RUN / 'request', RUN / 'reply'
         need(not request.exists(), 'pending request, investigate before recovery')
         reply.unlink(missing_ok=True)
@@ -549,7 +574,7 @@ def run_job(args):
 
 
 def _run_job(args, check, wait):
-    status = submit('status')
+    status = submit('status', check=check)
     check()
     need(status['status'] == 'owned', 'guard unavailable')
     user = pwd.getpwnam(args.user)
@@ -613,7 +638,13 @@ def _run_job(args, check, wait):
         need(time.monotonic() < approval_deadline and proc.poll() is None, 'stale approval')
         check()
         envelope = {'message': job, 'signature': signature}
-        received = submit('grant', envelope)
+        try:
+            received = submit('grant', envelope, check=check)
+        except (JobCancelled, LockTimeout):
+            # These exceptions can only occur before publication. Any
+            # uncertain worker outcome still needs the release attempt.
+            envelope = None
+            raise
         check()
         need(received.get('status') == 'granted' and received['tag'] == tag and
              group(tag) == (ident, True) and proc.poll() is None, 'launch gate refused')

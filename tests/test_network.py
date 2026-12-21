@@ -9,7 +9,7 @@ import runpy
 import subprocess
 import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = ROOT / 'allow-network'
@@ -63,6 +63,33 @@ class Requests(unittest.TestCase):
             self.main(args)
             self.exec.assert_called_once_with('/usr/bin/doas', ['/usr/bin/doas',
                                                *self.expected([BOX, '--network', 'host', *COMMAND])])
+
+    def test_invalid_sandbox_requests_stop_before_authentication(self):
+        for tail, message in [
+                ([], 'provide a sandbox program'),
+                (['--file', 'input', '--'], 'provide a sandbox program'),
+                (['--file', 'input'] * 8 + ['--file-as', 'more', '/work/doc', 'true'], 'maximum 8'),
+                (['--network=offline', 'true'], 'duplicate option --network'),
+                (['--seconds', '2', '--seconds=3', 'true'], 'duplicate option --seconds'),
+                (['--seconds', '0', 'true'], '1..3600'),
+                (['--bundle', '/opt/a', '--bundle', '/opt/b', 'true'], 'duplicate option --bundle'),
+                (['--file-as', 'input'], 'expected 2 arguments')]:
+            for mode in ([], ['--preview']):
+                with self.subTest(tail=tail, mode=mode), redirect_stdout(io.StringIO()):
+                    self.refuse([*mode, *ENDPOINT, '--', 'sandbox', '--network', 'host', *tail], message)
+        self.refuse(['--boxed', *ENDPOINT, '--', '--network', 'host', 'echo'], 'duplicate option')
+        self.access.assert_not_called()
+
+    def test_sandbox_preflight_preserves_program_arguments(self):
+        for separator in ([], ['--']):
+            command = [BOX, '--network=host', '--seconds', '20', '--file', 'absent',
+                       '--file-as', 'other', '/work/doc', *separator, 'echo',
+                       '--network', 'offline', '--network=host', '--seconds=0', '--file-as']
+            with self.subTest(separator=separator), redirect_stdout(io.StringIO()) as output:
+                self.main(['--preview', *ENDPOINT, '--', *command])
+                self.assertEqual(json.loads(output.getvalue())['argv'], command)
+        self.exec.assert_not_called()
+        self.access.assert_not_called()
 
     def test_explicit_network_and_directory(self):
         for opt in ([], ['--network', 'loopback'], ['--network=offline']):
@@ -165,7 +192,8 @@ class Requests(unittest.TestCase):
                 side_effect=ValueError('no verified guard')) as submit, \
                 patch.object(subprocess, 'Popen') as launch, self.assertRaisesRegex(ValueError, 'no verified guard'):
             cli(argv[1:])
-        submit.assert_called_once_with('status')
+        submit.assert_called_once_with('status', check=ANY)
+        self.assertTrue(callable(submit.call_args.kwargs['check']))
         launch.assert_not_called()
 
 

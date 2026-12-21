@@ -19,6 +19,33 @@ class Once(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+def check_sandbox(args):
+    # The client can be installed alone and run by root. Parse the launcher
+    # prefix locally without executing a helper or inspecting the job's files.
+    parser = argparse.ArgumentParser(prog='allow-network -- sandbox', add_help=False,
+                                     allow_abbrev=False, argument_default=argparse.SUPPRESS)
+    if args[:2] != ['--network', 'host'] and args[:1] != ['--network=host']:
+        parser.error('use sandbox --network host before sandbox options to request a grant')
+    parser.add_argument('--network', action=Once)
+    parser.add_argument('--seconds', action=Once, type=int)
+    parser.add_argument('--bundle', action=Once)
+    parser.add_argument('--gui', action='store_true')
+    parser.add_argument('--exec-file', action='store_true')
+    parser.add_argument('--file', action='append')
+    parser.add_argument('--file-as', dest='file', action='append', nargs=2)
+    parser.add_argument('program', nargs=argparse.REMAINDER, default=[])
+    options = parser.parse_args(args)
+    if hasattr(options, 'seconds') and not 1 <= options.seconds <= 3600:
+        parser.error('sandbox time must be 1..3600 seconds')
+    if len(getattr(options, 'file', [])) > 8:
+        parser.error('maximum 8 input files')
+    program = options.program
+    if program[:1] == ['--']:
+        program = program[1:]
+    if not program or not program[0]:
+        parser.error('provide a sandbox program after the launcher options')
+
+
 def request(argv):
     parser = argparse.ArgumentParser(
         prog='allow-network', description=__doc__, allow_abbrev=False,
@@ -67,9 +94,8 @@ def request(argv):
         if not path:
             parser.error('use an absolute path or a system program name')
         command[0] = path
-    if (command[0] == SANDBOX and command[1:3] != ['--network', 'host']
-            and command[1:2] != ['--network=host']):
-        parser.error('use sandbox --network host before sandbox options to request a grant')
+    if command[0] == SANDBOX:
+        check_sandbox(command[1:])
     cwd = a.cwd if hasattr(a, 'cwd') else os.getcwd()
     if not os.path.isabs(cwd) or '..' in cwd.split('/'):
         parser.error('use an absolute job directory without ..')

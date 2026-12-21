@@ -59,7 +59,10 @@ def job_sign(a):
     need(os.geteuid() != 0, 'use a trusted signer')
     job = p.check_job(p.parse(p.decode(ask('Paste job challenge > '))))
     need(job['host'] == a.host and job['policy'] == a.policy, 'host or approved policy mismatch')
-    prompt = '\nReview command, identity, endpoint and duration. Type GRANT > '
+    prompt = (f"\nGrant {job['proto'].upper()} {job['ip']}:{job['port']} for {job['seconds']} seconds"
+              f" to the job above (UID {job['uid']}). Existing permissions still apply.\n"
+              "The digest covers only the initial executable. Files and programs loaded later can change.\n"
+              "Review the command and identity. Type GRANT > ")
     need(ask(pretty(job) + prompt) == 'GRANT', 'cancelled')
     p.check_job(job)
     sig = p.sign(job, a.key, p.JOB)

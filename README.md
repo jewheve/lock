@@ -24,7 +24,11 @@ From the repository root, run these commands as a **non-root user**. They leave 
 
 The first command checks isolation. The second prints `# lock` from a private copy of this file. If isolation fails, the launcher stops.
 
+If the final launch fails, `sandbox` names the program and returns 127 for a missing program or interpreter, or 126 for other execution errors. A running program can return the same codes. Check the diagnostic on stderr.
+
 The sandbox needs x86-64 or AArch64 Linux, merged `/usr`, user namespaces, `openat2`, `/usr/bin/python3`, non-setuid Bubblewrap at `/usr/bin/bwrap` and `libseccomp.so.2`.
+
+When testing in a container, use an init process that [reaps exited children](https://github.com/containers/bubblewrap/issues/587), such as Docker's `--init`. Otherwise, repeated runs can leave defunct processes that count toward the user's process limit.
 
 ### Share selected files
 
@@ -64,7 +68,7 @@ Only host mode imports the host's IPv4 DNS servers and CA bundle when available.
 
 - The default time limit is 120 seconds. Set it with `--seconds` (1–3,600). Time spent waiting for an output pipe to drain counts toward this limit. Timeouts return 124.
 - Combined output is limited to 16 MiB. Treat redirected output as untrusted.
-- Standard input is `/dev/null`. The CLI has a private home and temporary storage. Some resource limits apply per process or user, so the job has no aggregate memory guarantee.
+- Standard input is `/dev/null`. The CLI has a private home and temporary storage. Its 1 GiB address-space limit applies to each process. For a limit across the whole job, use a [cgroup v2 memory limit](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files) and verify it on the host.
 - `--gui` requires Wayland and Landlock ABI 6 or newer. It exposes procfs and a Wayland peer that can pass file descriptors. Prefer the CLI for untrusted documents. Keep browser sandboxing enabled.
 - `--bundle` exposes a live, read-only vendor directory under `/opt`.
 
@@ -82,6 +86,15 @@ This prints a JSON request for 20 seconds of TCP access. It does **not** run cur
 TCP is the default. Use `--proto udp` for UDP. Grants last 10–7,200 seconds and default to 600. Run `./allow-network --help` for all options.
 
 Keep secrets out of arguments. A preview can reject oversized requests early. The guard checks the final 3,000-byte limit after adding the job details.
+
+For a sandboxed job, specify the grant duration before `--` and the sandbox time limit after `sandbox --network host`. They default to 600 and 120 seconds respectively.
+
+```sh
+./allow-network --preview --ip 10.0.0.20 --port 8080 --seconds 30 \
+  -- sandbox --network host --seconds 20 curl http://10.0.0.20:8080/
+```
+
+The client checks launcher option syntax and requires a program before asking for approval. It leaves the program's arguments unchanged. Only the launcher checks file paths, file contents and the runtime environment.
 
 ## Network lab procedure
 

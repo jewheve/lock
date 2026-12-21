@@ -211,7 +211,9 @@ The worker inserts the cgroup ID, destination address and port into a timed kern
 
 The guard attempts early removal on job exit and may stop a job that runs past the deadline. Expiry follows the kernel clock. Restoring a VM snapshot can affect that clock and the grant state. This client accepts no DNS names, wildcard grants or root jobs.
 
-To cancel a job, press Ctrl+C. The launcher also handles `SIGTERM` and `SIGHUP`. It lets any pending worker operation finish, closes the launch gate, requests a stop for the job and attempts early release. Cancellation returns 130 for `SIGINT`, 143 for `SIGTERM` or 129 for `SIGHUP`. These codes report interruption. Check the unit and grant if cleanup is unconfirmed. A crash or `SIGKILL` can prevent cleanup, so the kernel timeout remains necessary.
+To cancel a job, press Ctrl+C. The launcher also handles `SIGTERM` and `SIGHUP`. You can cancel while waiting for the client lock before a status or grant request. Each job request, including release, has a 30-second budget to acquire that lock. Once the launcher submits a request, it lets the worker operation finish before handling cancellation.
+
+The launcher closes the launch gate, requests a stop for the job and attempts early release. Cancellation returns 130 for `SIGINT`, 143 for `SIGTERM` or 129 for `SIGHUP`. These codes report interruption. If cleanup is unconfirmed, check the unit and [inspect the grant sets](#8-troubleshooting-recovery-and-removal). A crash or `SIGKILL` can prevent cleanup, so the kernel timeout remains necessary.
 
 ## 7. Change the policy or disable the guard
 
@@ -242,7 +244,11 @@ During this transition, `check` and `stage` verify the previous signature and re
 
 ## 8. Troubleshooting, recovery and removal
 
+`lock-guard status` verifies ownership and static rules. To check temporary entries and their remaining lifetimes, inspect both sets on the active host. Match the destination, port and job cgroup. Other jobs may have their own entries.
+
 ```sh
+sudo /usr/sbin/nft -n list set inet lock_guard tcp4
+sudo /usr/sbin/nft -n list set inet lock_guard udp4
 sudo journalctl -b -u lock-guard-boot.service -u lock-guard.socket -u lock-guard.service --no-pager
 sudo /usr/local/sbin/lock-guard identity
 ```

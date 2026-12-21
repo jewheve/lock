@@ -388,7 +388,7 @@ with socket.socket() as server:
 
     def test_executable_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
-            program = Path(tmp) / 'test-command'
+            program = Path(tmp) / 'allow-network'
             program.write_text('#!/bin/sh\nprintf "%s" "$1"\n')
             program.chmod(0o600)
             self.assert_refused(b'executable input must be executable', '--exec-file', program)
@@ -397,9 +397,32 @@ with socket.socket() as server:
                 self.assert_refused(b'executable input must be executable', '--exec-file', program)
                 return
             program.chmod(0o700)
-            result = launch('--exec-file', program, 'literal $value')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, b'literal $value')
+            # A bare filename must select the same snapshot as an explicit path.
+            for name in (program, './allow-network', 'allow-network'):
+                with self.subTest(name=name):
+                    result = launch('--exec-file', name, 'literal $value', cwd=tmp)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, b'literal $value')
+
+    def test_exec_errors(self):
+        for name, status in [('missing\ncommand\x1b[2J', 127), ('/etc/passwd', 126)]:
+            with self.subTest(name=name):
+                result = launch(name, 'private argument')
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout, b'')
+                self.assertEqual(len(result.stderr.splitlines()), 1)
+                self.assertIn(ascii(name).encode(), result.stderr)
+                self.assertNotIn(b'private argument', result.stderr)
+        result = launch('--', '')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn(b'Traceback', result.stderr)
+
+    def test_program_can_return_exec_error_codes(self):
+        for status in (126, 127):
+            with self.subTest(status=status):
+                result = launch('sh', '-c', f'exit {status}')
+                self.assertEqual(result.returncode, status)
+                self.assertEqual(result.stderr, b'')
 
     def test_host_input_and_extra_descriptors_are_not_forwarded(self):
         with tempfile.TemporaryFile() as extra:

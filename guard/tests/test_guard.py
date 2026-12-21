@@ -113,6 +113,61 @@ class LaunchGate(unittest.TestCase):
         self.execute.assert_not_called()
 
 
+class ClientLock(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(r, 'RUN', Path(folder)))
+        (r.RUN / 'state.json').touch()
+        self.systemctl = self.enterContext(patch.object(sp, 'run', return_value=Mock(returncode=3)))
+        self.write = self.enterContext(patch.object(r, 'write'))
+        self.holder = self.enterContext((r.RUN / 'client.lock').open('w'))
+        fcntl.flock(self.holder, fcntl.LOCK_EX)
+        flock = fcntl.flock
+
+        def acquire(fd, flags):
+            # A blocking regression must fail the test without hanging the suite.
+            self.assertTrue(flags & fcntl.LOCK_NB)
+            return flock(fd, flags)
+
+        self.enterContext(patch.object(fcntl, 'flock', side_effect=acquire))
+
+    def test_cancel_wait_without_starting_a_worker(self):
+        with patch.object(time, 'sleep', side_effect=lambda _: signal.raise_signal(signal.SIGTERM)):
+            with self.assertRaises(r.JobCancelled) as cancelled:
+                r.run_job(None)
+        self.assertEqual(cancelled.exception.args, (signal.SIGTERM,))
+        self.systemctl.assert_not_called()
+        self.write.assert_not_called()
+
+    def test_retry_waits_for_release(self):
+        with patch.object(time, 'sleep', side_effect=lambda _: self.holder.close()) as sleep, \
+                self.assertRaisesRegex(ValueError, 'owner socket inactive'):
+            r.submit('status', check=Mock())
+        sleep.assert_called_once()
+        self.systemctl.assert_called_once()
+
+    def test_bounded_wait_including_cleanup(self):
+        for op in ('grant', 'release'):
+            with self.subTest(op=op), patch.object(time, 'monotonic', side_effect=[0, 0, 31]), \
+                    patch.object(time, 'sleep'), self.assertRaisesRegex(r.LockTimeout, 'client.lock'):
+                r.submit(op, check=Mock() if op == 'grant' else None)
+            self.systemctl.assert_not_called()
+            self.write.assert_not_called()
+
+    def test_cancel_during_socket_check_does_not_publish_grant(self):
+        self.holder.close()
+
+        def active(*args, **kwargs):
+            signal.raise_signal(signal.SIGHUP)
+            return Mock(returncode=0)
+
+        self.systemctl.side_effect = active
+        with r.job_signals() as (check, _), self.assertRaises(r.JobCancelled):
+            r.submit('grant', {}, check=check)
+        self.systemctl.assert_called_once()
+        self.write.assert_not_called()
+
+
 class JobCleanup(unittest.TestCase):
     def test_cancellation_keeps_first_signal_and_restores_handlers(self):
         signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
