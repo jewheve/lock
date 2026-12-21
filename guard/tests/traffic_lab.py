@@ -3,7 +3,7 @@
 Run only as a dedicated lab unit in a disposable VM. No system unit edits.
 The two endpoints exchange fixed bytes. There is no remote command protocol.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 import os
 from pathlib import Path
@@ -89,7 +89,7 @@ def peer(control):
     link('lgpeer', PEER, PEER_MAC, PEER6, HOST6, HOST_MAC)
     with listener(PEER, 18080) as server, listener(PEER, 18081, socket.SOCK_DGRAM) as udp, \
             listener(PEER, 18082, socket.SOCK_DGRAM) as other, \
-            listener(PEER6, 18081, socket.SOCK_DGRAM) as udp6:
+            listener(PEER6, 18081, socket.SOCK_DGRAM) as udp6, ExitStack() as evidence:
         control.sendall(b'ready')
         inbound, outgoing = [], None
         while True:
@@ -98,6 +98,15 @@ def peer(control):
                 return
             if op == b'capture':
                 captured_matrix(control, udp, other)
+            elif op == b'capture_tcp':
+                from tests.packet_evidence import capture
+                # One approved byte and two tracked replies after expiry.
+                # The latter confirm that observation continued through expiry.
+                nf.need(len(inbound) == 2, 'missing TCP control connections')
+                expected = [(PEER, 18080, ord('X'))]
+                expected.extend((PEER, conn.getsockname()[1], ord('X')) for conn in inbound)
+                evidence.enter_context(capture('expiry', expected))
+                control.sendall(b'listening')
             elif op == b'connect':
                 inbound.append(socket.create_connection((HOST, 18022), timeout=2))
                 control.sendall(b'connected')
@@ -127,19 +136,19 @@ def receive(endpoint):
     return data
 
 
-def transmit(connection, addr, expected):
+def transmit(connection, addr, expected, marker=b'X'):
     try:
         if addr:
-            connection.sendto(b'X', addr)
+            connection.sendto(marker, addr)
         else:
-            connection.sendall(b'X')
+            connection.sendall(marker)
     except OSError as exc:
         if expected != b'none' or exc.errno not in (errno.EPERM, errno.EACCES):
             raise
 
 
-def observe(control, connection, op, expected, addr=None):
-    transmit(connection, addr, expected)
+def observe(control, connection, op, expected, addr=None, *, marker=b'X'):
+    transmit(connection, addr, expected, marker)
     control.sendall(op)
     expect(control, expected)
 
@@ -324,11 +333,14 @@ def exercise(control, ident, check_uid):
             print('PASS IPv6 input, new output, tracked replies and ::1 blocked before, during and after IPv4 grant', flush=True)
             observe(control, udp, b'udp', b'none', (PEER, 18081))
             print('PASS UDP default, grant, wrong port and revocation', flush=True)
+            if capture:
+                control.sendall(b'capture_tcp')
+                expect(control, b'listening')
             owner.grant('tcp', nf.lease_key(ident, PEER, 18080), 2500)
             with socket.create_connection((PEER, 18080), timeout=2) as outbound:
                 observe(control, outbound, b'accept', b'X')
                 time.sleep(3)
-                observe(control, outbound, b'tcp', b'none')
+                observe(control, outbound, b'tcp', b'none', marker=b'Y')
                 observe(control, first, b'first', b'X')
                 observe(control, second, b'second', b'X')
             print('PASS established outbound TCP stops at expiry. Inbound replies continue.')

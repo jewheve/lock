@@ -79,6 +79,8 @@ The lab requires working IPv6 in the test namespaces. It proves delivery on the 
 
 For IPv4, replies to both new and existing inbound TCP connections must pass. UDP must fail before a grant, after revocation and on the wrong port. Outbound TCP data must stop when the grant expires. Test real SSH, client approval and worker exit separately. Stop if any check fails.
 
+The disconnected QEMU guest also checks packet captures on its private receiving links. The TCP test expects one byte on the granted connection, no second byte after expiry and a reply on each of two inbound connections after expiry. The builder requires all three capture summaries (12 UDP, 3 TCP and 5 UDP markers) with zero reported kernel drops.
+
 The [Test 2 workflow](../.github/workflows/guard-test-2.yml) also builds a disconnected Debian guest for the installed guard. It checks cancellation while waiting for approval, overlapping signed jobs for one user on separate ports, concurrent denial, networkd dependencies, owner loss and signed disablement over four boots. It installs Bubblewrap and `sandbox` inside the guest to test cancellation after approval. A sandboxed child must reach the approved TCP port, fail on a second port and reach the first again. The guest tests `SIGINT`, `SIGTERM` and `SIGHUP` both before approval and during an active grant. Each cancellation must leave the unit stopped, the launch gate removed and the owner unchanged. The active grant must disappear before expiry. See [reproduction instructions](VALIDATION.md#reproduce-and-review).
 
 The worker permits up to 32 starts per 10 seconds to accommodate short jobs. Each job normally requests status, admission and release. A failed owner check refuses the request before dispatch.

@@ -24,7 +24,28 @@ def record(marker=9, dest=PEER, port=18081):
     return struct.pack('<IIII', 0, 0, len(frame), len(frame)) + frame
 
 
+def tcp_record(payload=b'X', port=18080, options=b'', offset=None):
+    size = 20 + len(options)
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + size + len(payload), 0, 0, 64,
+                     socket.IPPROTO_TCP, 0, socket.inet_aton(SOURCE), socket.inet_aton(PEER))
+    words = size // 4 if offset is None else offset
+    tcp = struct.pack('!HHIIBBHHH', 30000, port, 1, 2, words << 4, 16, 4096, 0, 0)
+    frame = bytes(12) + b'\x08\x00' + ip + tcp + options + payload
+    return struct.pack('<IIII', 0, 0, len(frame), len(frame)) + frame
+
+
 class PacketEvidence(unittest.TestCase):
+    def test_tcp_marker_with_options_and_empty_ack(self):
+        data = HEADER + tcp_record(b'') + tcp_record(options=b'\x01' * 12)
+        self.assertEqual(verify(data, STATS, SOURCE, [(PEER, 18080, ord('X'))], 'tcp'), 1)
+
+    def test_tcp_requires_only_expected_data(self):
+        for body in (tcp_record(b''), tcp_record() + tcp_record(b'Y'), tcp_record() * 2,
+                     tcp_record(b'XY'), tcp_record(port=18081), tcp_record(offset=4),
+                     tcp_record(offset=6), tcp_record()[:-1], record()):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                verify(HEADER + body, STATS, SOURCE, [(PEER, 18080, ord('X'))], 'tcp')
+
     def test_exact_match(self):
         self.assertEqual(verify(HEADER + record(), STATS, SOURCE, EXPECTED), 1)
 
