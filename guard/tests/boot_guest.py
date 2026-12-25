@@ -19,8 +19,7 @@ import policy as p
 from nf import need
 from packet_evidence import capture
 
-GUARD = '/usr/local/sbin/lock-guard'
-REQUEST = '/usr/local/bin/allow-network'
+JAIL = '/usr/local/bin/jail'
 NETWORK = 'systemd-networkd.service'
 BOOT = 'lock-guard-boot.service'
 NEXT = Path('/etc/lock-guard/next.json')
@@ -33,7 +32,9 @@ def run(*args):
 
 
 def guard(*args):
-    return p.parse(run(GUARD, *args))
+    if args == ('status',):
+        return p.parse(run(JAIL, 'check'))
+    return p.parse(run(JAIL, 'policy', *args))
 
 
 def active(unit):
@@ -160,9 +161,8 @@ def challenge(status, port, argv, *, target=TARGET, proto='tcp', seconds=90):
     # Each installed client gets a distinct controlling terminal and cgroup.
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve(REQUEST, [REQUEST, '--user', 'labuser', '--ip', target, '--port',
-                            str(port), '--proto', proto, '--seconds', str(seconds),
-                            '--cwd', '/tmp', '--', *argv], p.ENV)
+        os.execve(JAIL, [JAIL, '-a', f'{target}:{port}', '--user', 'labuser',
+                         '--proto', proto, '--seconds', str(seconds), '--cwd', '/tmp', '--', *argv], p.ENV)
     try:
         output = b''
         while b'Paste signature only > ' not in output:
@@ -244,7 +244,7 @@ if probe(8080) != b'REACHED' or probe(443) != b'DENIED' or probe(8080) != b'REAC
 print('LEASE ACTIVE', flush=True)
 time.sleep(60)
 """
-    argv = ['/usr/local/bin/sandbox', '--network', 'host', '/usr/bin/python3', '-IS', '-c', workload, CLIENT]
+    argv = [JAIL, '--network', 'host', '/usr/bin/python3', '-IS', '-c', workload, CLIENT]
     need(tcp_grants() == 0, 'unexpected TCP grant before sandbox')
     with challenge(status, 8080, argv) as (pid, fd, msg):
         def cancel():
@@ -311,7 +311,7 @@ print('REACHED', flush=True)
                  and b'cleanup unconfirmed' not in output, 'signed job or cleanup failed')
     finally:
         checkpoint.unlink(missing_ok=True)
-    print('PASS allow-network requested a signed job, child twice on 8080, wrong port denied, sibling UID 1200 and root denied during grant')
+    print('PASS jail -a requested a signed job, child twice on 8080, wrong port denied, sibling UID 1200 and root denied during grant')
 
 
 def signed_udp(status):
@@ -386,17 +386,19 @@ def exercise():
         server.terminate()
         server.wait(timeout=5)
     guard('stage', 'disable')
+    attempt = sp.run([JAIL, 'uninstall'], capture_output=True, env=p.ENV, timeout=15)
+    need(attempt.returncode and b'may still be active' in attempt.stderr, 'premature removal')
     need(guard('status') == status, 'staged disable affected current boot')
     # End the isolated VM trial with a planned owner shutdown. Status and a
     # fresh client must refuse service without implicitly reopening the socket.
     run('systemctl', 'stop', 'lock-guard.socket')
-    request = [REQUEST, '--user', 'labuser', '--ip', TARGET, '--port', '8080',
+    request = [JAIL, '-a', '--user', 'labuser', '--ip', TARGET, '--port', '8080',
                '--seconds', '30', '--', '/usr/bin/true']
-    for command in ([GUARD, 'status'], request):
+    for command in ([JAIL, 'check'], request):
         result = sp.run(command, capture_output=True, env=p.ENV, timeout=15)
         need(result.returncode == 1 and b'owner socket inactive' in result.stderr and
              not active('lock-guard.socket'), 'missing owner did not stop client')
-    print('PASS status and allow-network refused after owner shutdown, socket stayed inactive')
+    print('PASS status and jail -a refused after owner shutdown, socket stayed inactive')
     NEXT.rename('saved-next')
     print('PASS disable staged, live policy unchanged')
 
@@ -414,16 +416,29 @@ def missing():
 def disabled():
     need(active(BOOT) and active(NETWORK), 'signed disable failed')
     need(b'lock_guard' not in run('nft', 'list', 'tables'), 'guard still installed')
-    need(sp.run([GUARD, 'status'], timeout=10).returncode != 0, 'unexpected active guard')
+    need(sp.run([JAIL, 'check'], timeout=10).returncode != 0, 'unexpected active guard')
     before = run('nft', '-s', 'list', 'ruleset')
-    result = sp.run([REQUEST, '--user', 'labuser', '--ip', TARGET, '--port', '8080',
+    result = sp.run([JAIL, '-a', '--user', 'labuser', '--ip', TARGET, '--port', '8080',
                      '--seconds', '30', '--', '/usr/bin/true'], capture_output=True,
                     env=p.ENV, timeout=15)
     need(result.returncode == 1 and b'no verified guard' in result.stderr,
          'client did not refuse disabled guard')
     need(run('nft', '-s', 'list', 'ruleset') == before, 'client changed rules after disable')
-    print('PASS allow-network refused disabled guard without changing rules')
-    print('PASS Test 2 completed all guest boots including signed disable')
+    print('PASS jail -a refused disabled guard without changing rules')
+    # The disable revision has booted. Remove only our own test dependency.
+    history = (NEXT, Path('/etc/lock-guard/identity.json'), Path('/var/lib/lock-guard/head.json'))
+    saved = [path.read_bytes() for path in history]
+    Path('/etc/systemd/system/systemd-networkd.service.d/60-lock-guard.conf').unlink()
+    run('systemctl', 'daemon-reload')
+    run('systemctl', 'disable', BOOT)
+    run('systemctl', 'stop', 'lock-guard.socket', BOOT)
+    run(JAIL, 'uninstall')
+    run('systemctl', 'daemon-reload')
+    need(not p.ENGINE.exists() and saved == [path.read_bytes() for path in history],
+         'removal did not preserve history or left engine installed')
+    need(b'--network' in run(JAIL, '--help') and run('nft', '-s', 'list', 'ruleset') == before,
+         'removal changed firewall or removed launcher')
+    print('PASS Test 2 completed all guest boots including signed disable and removal')
 
 
 if __name__ == '__main__':

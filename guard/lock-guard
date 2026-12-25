@@ -75,7 +75,9 @@ def job_sign(a):
 
 
 def cli(argv):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    policy_command = argv[:1] and argv[0] in ('sign', 'approve', 'enroll', 'identity', 'check', 'stage')
+    parser = argparse.ArgumentParser(prog='jail policy' if policy_command else 'lock-guard',
+                                     description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest='command', required=True)
     seen = set()
 

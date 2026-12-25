@@ -2,15 +2,15 @@
 
 The project targets IPv4 only. The [IPv6 policy](NETWORK-GUARD.md#ipv6-policy) denies inbound and outbound IPv6 by default. All network permissions below apply only to IPv4.
 
-## Independent tools
+## One command with separate privileges
 
-**`lock-guard` is the only network guard.** It owns the [host policy](NETWORK-GUARD.md) and the grant lifecycle. The client submits requests through the guard's fixed `run` command. The guard and sandbox work independently.
+**The private `lock-guard` helper enforces network policy.** It owns the [host policy](NETWORK-GUARD.md) and the grant lifecycle. The client submits requests through the guard's fixed `run` command. The guard and sandbox work independently.
 
-- [`sandbox`](sandbox) confines one program and its children. Each job starts offline. The user can request private loopback or shared host IPv4 without changing firewall rules.
+- [`jail`](jail) confines one program and its children. Each job starts offline. The user can request private loopback or shared host IPv4 without changing firewall rules.
 - The network guard enforces the [host defaults](NETWORK-GUARD.md#planned-host-policy) for Internet, LAN and host loopback, including for jobs outside the sandbox. The guard owns firewall changes and validates exceptions. It can enforce its policy without a grant client.
-- [`allow-network`](allow-network) requests a signed, time-limited exception for one job. The client must refuse to launch that job if the guard is inactive or cannot verify its policy. The client can preview a request offline. Signing happens separately on the trusted signer.
+- [`jail -a`](jail) requests a signed, time-limited exception for one job. The client must refuse to launch that job if the guard is inactive or cannot verify its policy. The client can preview a request offline. Signing happens separately on the trusted signer.
 
-**When combined, both policies must permit a connection.** A grant adds no connectivity to an offline sandbox. Separate LAN and Internet controls remain planned. If the sandbox detects that a required grant is missing, it should direct the user to `allow-network`. Detection is only a hint. It must never authorize traffic, widen a request or silently invoke the other tool.
+**When combined, both policies must permit a connection.** A grant adds no connectivity to an offline sandbox. Separate LAN and Internet controls remain planned. If the sandbox detects that a required grant is missing, it should direct the user to `jail -a`. Detection is only a hint. It must never authorize traffic, widen a request or silently request a grant.
 
 ## Loopback policy
 
@@ -44,13 +44,13 @@ Minimize what each job can learn about the host as well as what it can change. E
 - **Keep permissions independent.** Start offline with temporary storage. Selecting a file, opening a window or choosing a less restrictive isolation level must never implicitly grant network, persistent storage or hardware access.
 - **Fail closed.** If the launcher cannot enforce the requested limits, stop before execution and explain why. Keep enforcement simple enough to review and test.
 
-**Current limits.** The [launcher](sandbox) still exposes several read-only trees under `/usr`, including `/usr/share`. It generates a private `/etc`. Only host networking imports IPv4 resolver addresses and the host CA bundle, which may include locally installed roots. GUI mode exposes `/etc/fonts` when present. The [roadmap](ROADMAP.md#reducing-host-exposure) describes how to narrow this access.
+**Current limits.** The [launcher](jail) still exposes several read-only trees under `/usr`, including `/usr/share`. It generates a private `/etc`. Only host networking imports IPv4 resolver addresses and the host CA bundle, which may include locally installed roots. GUI mode exposes `/etc/fonts` when present. The [roadmap](ROADMAP.md#reducing-host-exposure) describes how to narrow this access.
 
 ## Network threat model
 
 Assume an attacker can run code as host root (UID 0 in the initial user namespace). The owner controls a separate signing key.
 
-**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** Review the guard against this goal. The [guard's policy](NETWORK-GUARD.md#threat-model) applies equally to root. Under the default policy, Internet and LAN access require a temporary grant through `allow-network`. An unauthorized attempt to edit the rules, flush the firewall or turn off the guard must fail. A determined root attacker may still find an indirect way around the policy.
+**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** Review the guard against this goal. The [guard's policy](NETWORK-GUARD.md#threat-model) applies equally to root. Under the default policy, Internet and LAN access require a temporary grant through `jail -a`. An unauthorized attempt to edit the rules, flush the firewall or turn off the guard must fail. A determined root attacker may still find an indirect way around the policy.
 
 **Goal 1 — Prevent deliberate bypass by host root (adoption undecided).** This broader goal would require blocking traffic outside the policy and approved exceptions even when an attacker knows the design and acts through another process. A local design assumes a trusted kernel and must protect its enforcement and boot paths. I will [study its feasibility](#research-leads-for-goal-1) before deciding whether to adopt it.
 
@@ -73,7 +73,7 @@ The [fixed engine](guard/engine.nft) and signed owner policy govern the host net
 
 ### How a grant works
 
-1. `allow-network` parses the [request](README.md#preview-a-network-grant-without-privileges). A preview ends locally. A live request replaces the client process with the installed `lock-guard run` command, using local administrative authentication when needed.
+1. `jail -a` parses the [request](README.md#preview-a-network-grant-without-privileges). A preview ends locally. A live request replaces the client process with the private `lock-guard run` helper, using local administrative authentication when needed.
 2. The guard verifies its status and starts a waiting service for the non-root account. The trusted signer reviews the job's arguments, working directory, resolved executable path, digest, identity, cgroup, endpoint, lifetime, host, boot and policy. For a sandboxed job, the digest covers the sandbox launcher.
 3. The guard worker verifies the signed approval, consumes it once and inserts a timed element into the TCP or UDP set. The guard opens the launch gate only after readback and another cgroup check. The runner rechecks identity and hashes the same descriptor it executes. It checks a conservative boot-clock deadline again after hashing. Script interpreters require a readable descriptor across exec.
 4. The guard requests early removal on exit. Kernel expiry limits the exception if cleanup fails. No request installs the baseline, changes forwarding or starts an inactive guard.

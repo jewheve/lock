@@ -1,12 +1,12 @@
 # lock network guard
 
-Experimental build for review, 20 December 2026. Start in a disposable VM with an independent console and a tested snapshot. **Keep this build off remote servers and sensitive systems.** [Test 2](VALIDATION.md) covers specific lab configurations. Blocking outbound traffic can disrupt DNS, DHCP, IPv6, updates and administrative access.
+Experimental build for review. Start in a disposable VM with an independent console and a tested snapshot. **Keep this build off remote servers and sensitive systems.** [Test 2](VALIDATION.md) covers specific lab configurations. Blocking outbound traffic can disrupt DNS, DHCP, IPv6, updates and administrative access.
 
 [Release gates](ACCEPTANCE.md) · [Test results](VALIDATION.md) · [Owner rules](guard.nft) · [Fixed rules](engine.nft) · [Optional forwarding example](examples/forward.nft) · [Implementation references](REFERENCES.md)
 
 ## What the guard does
 
-`lock-guard` is the only network guard. [`allow-network`](../allow-network) only submits job requests to it. The guard manages one nftables table, `inet lock_guard`, in the system network namespace. The owner writes native nftables rules and signs each revision on a trusted machine. systemd opens a Netfilter socket and holds its file descriptor between short-lived worker processes. The kernel filters packets and expires temporary grants. No guard process stays running while idle. The socket unit stays active, and the guard’s job launcher waits for the temporary job to finish.
+[`jail`](../jail) is the public command. Its private `lock-guard` helper handles privileged network operations. `jail -a` can only request a job. `jail check` asks the helper to verify current network protection. The guard manages one nftables table, `inet lock_guard`, in the system network namespace. The owner writes native nftables rules and signs each revision on a trusted machine. systemd opens a Netfilter socket and holds its file descriptor between short-lived worker processes. The kernel filters packets and expires temporary grants. No guard process stays running while idle. The socket unit stays active, and the guard’s job launcher waits for the temporary job to finish.
 
 | Scope | Behavior of the supplied policy |
 | --- | --- |
@@ -29,7 +29,7 @@ An administrator who can replace the verifier or trusted keys, control PID 1, pa
 - Run systemd as PID 1. The target is systemd 257 with Netfilter Netlink socket support and a `systemd-run` that accepts `--expand-environment=no`. Avoid containers that share the host network namespace.
 - Install Python 3.12 or later at `/usr/bin/python3` with `os.unshare`, `os.pidfd_open` and glibc. There are no pip dependencies. The guard expects `/usr/sbin/nft` with JSON, both table flags and concatenated key types, and `/usr/bin/ssh-keygen` with SSHSIG support. Tests also require make, a C compiler and recent Linux headers.
 - Keep the signer's clock close to the host clock. Use a static IPv4 address for the first trial. Have a way to transfer files and signatures while disconnected.
-- Use `allow-network` for temporary requests. Only `lock-guard` can authorize and apply a grant. The `sandbox` tool remains independent. A network grant provides no file isolation.
+- Use `jail -a` for temporary requests. Only the guard can authorize and apply a grant. The ordinary `jail PROGRAM` sandbox works independently. A network grant provides no file isolation.
 
 Install dependencies while the machine still has network access. On Debian 13 or an Ubuntu release with compatible packages, start with the following commands.
 
@@ -81,7 +81,7 @@ For IPv4, replies to both new and existing inbound TCP connections must pass. UD
 
 The disconnected QEMU guest also checks packet captures on its private receiving links. The TCP test expects one byte on the granted connection, no second byte after expiry and a reply on each of two inbound connections after expiry. The builder requires all three capture summaries (12 UDP, 3 TCP and 5 UDP markers) with zero reported kernel drops.
 
-The [Test 2 workflow](../.github/workflows/guard-test-2.yml) also builds a disconnected Debian guest for the installed guard. It checks cancellation while waiting for approval, overlapping signed jobs for one user on separate ports, concurrent denial, networkd dependencies, owner loss and signed disablement over four boots. It installs Bubblewrap and `sandbox` inside the guest to test cancellation after approval. A sandboxed child must reach the approved TCP port, fail on a second port and reach the first again. The guest tests `SIGINT`, `SIGTERM` and `SIGHUP` both before approval and during an active grant. Each cancellation must leave the unit stopped, the launch gate removed and the owner unchanged. The active grant must disappear before expiry. See [reproduction instructions](VALIDATION.md#reproduce-and-review).
+The [Test 2 workflow](../.github/workflows/guard-test-2.yml) also builds a disconnected Debian guest for the installed guard. It checks cancellation while waiting for approval, overlapping signed jobs for one user on separate ports, concurrent denial, networkd dependencies, owner loss and removal after signed disablement over four boots. It installs Bubblewrap and `jail` inside the guest to test cancellation after approval. A sandboxed child must reach the approved TCP port, fail on a second port and reach the first again. The guest tests `SIGINT`, `SIGTERM` and `SIGHUP` both before approval and during an active grant. Each cancellation must leave the unit stopped, the launch gate removed and the owner unchanged. The active grant must disappear before expiry. See [reproduction instructions](VALIDATION.md#reproduce-and-review).
 
 The worker permits up to 32 starts per 10 seconds to accommodate short jobs. Each job normally requests status, admission and release. A failed owner check refuses the request before dispatch.
 
@@ -101,23 +101,26 @@ Transfer only `lock-admin.pub` through a trusted channel for initial enrollment.
 
 ## 3. Install the files without activating the guard
 
-The installer includes `/usr/local/bin/allow-network`. Check that the target paths are free of conflicting installations. [Retire any previous combined installation](../README.md#migrating-older-installations) before replacing its executable. Preview the installation as an unprivileged user.
+Run `../jail install` from this directory in a trusted checkout. It installs `/usr/local/bin/jail`, private network files and three systemd units. It leaves the running firewall and service activation unchanged. The installer refuses conflicting files or a modified installation. [Retire any previous installation](../README.md#migrating-older-installations) before migrating.
+
+Inspect a staged copy as an unprivileged user. Use a private empty directory for staging. A staged removal accesses only that directory and skips live system checks.
 
 ```sh
 stage_dir="$(mktemp -d)"
-make DESTDIR="$stage_dir" install
+../jail install --destdir "$stage_dir"
 find "$stage_dir" -type f -print
+../jail uninstall --destdir "$stage_dir"
 ```
 
 Review the files, compare the public key fingerprint with the owner's copy and use the test machine's console for installation and enrollment.
 
 ```sh
-sudo make install
+sudo ../jail install
 sudo systemctl daemon-reload
 sudo make verify-units
 ssh-keygen -lf ./lock-admin.pub
-sudo /usr/local/sbin/lock-guard enroll ./lock-admin.pub
-sudo /usr/local/sbin/lock-guard identity
+sudo /usr/local/bin/jail policy enroll ./lock-admin.pub
+sudo /usr/local/bin/jail policy identity
 ```
 
 Record the 32-digit hexadecimal `host` value on the owner's machine alongside the key fingerprint and machine identity. Enrollment deliberately rejects a second attempt. Never clone this identity onto another host. Installation and enrollment leave the live firewall unchanged.
@@ -143,7 +146,7 @@ On the owner's machine, enter the host ID recorded through the trusted channel a
 
 ```sh
 read -r HOST
-./lock-guard sign --host "$HOST" --revision 1 \
+../jail policy sign --host "$HOST" --revision 1 \
   --key "$HOME/.ssh/lock-admin" --grants "$HOME/.ssh/lock-jobs.pub" \
   --rules guard.nft --out policy-1.json
 ```
@@ -151,12 +154,12 @@ read -r HOST
 Save the digest printed by the signer alongside the package. Transfer a copy of `policy-1.json` to the host and use the console.
 
 ```sh
-sudo /usr/local/sbin/lock-guard check ./policy-1.json
-sudo /usr/local/sbin/lock-guard stage ./policy-1.json
-sudo /usr/local/sbin/lock-guard identity
+sudo /usr/local/bin/jail policy check ./policy-1.json
+sudo /usr/local/bin/jail policy stage ./policy-1.json
+sudo /usr/local/bin/jail policy identity
 ```
 
-`check` verifies the signature and revision and tests compilation and ownership acquisition in an isolated network namespace. The host firewall stays unchanged. `stage` repeats these checks and records the package for the next boot. Compare `digest` with the signer's record. `check` accepts only the next revision. After staging, use `identity` to inspect the recorded revision. It waits up to 30 seconds for the client lock so it can read the policy and revision record together. If that wait times out, repeat `identity` after the current operation finishes.
+`jail policy check FILE` verifies the signature and revision and tests compilation and ownership acquisition in an isolated network namespace. The host firewall stays unchanged. `stage` repeats these checks and records the package for the next boot. Compare `digest` with the signer's record. `jail policy check FILE` accepts only the next revision. The separate `jail check` command verifies live network protection. After staging, use `identity` to inspect the recorded revision. It waits up to 30 seconds for the client lock so it can read the policy and revision record together. If that wait times out, repeat `identity` after the current operation finishes.
 
 ## 5. Test boot and verify ownership
 
@@ -177,8 +180,8 @@ Omit `--now`. Check the dependencies for cycles and reboot the disposable machin
 
 ```sh
 sudo systemctl status lock-guard-boot.service lock-guard.socket --no-pager
-sudo /usr/local/sbin/lock-guard status
-sudo /usr/local/sbin/lock-guard status
+sudo /usr/local/bin/jail check
+sudo /usr/local/bin/jail check
 sudo /usr/sbin/nft -n list table inet lock_guard
 systemctl show lock-guard.service -p ActiveState -p MainPID
 ```
@@ -191,20 +194,20 @@ Set up an unprivileged account named `alice` and an HTTP listener on the lab net
 
 Install matching signer, guard and client versions before requesting new grants. Finish old jobs before upgrading. The host policy and engine format are unchanged by the job protocol update. Approvals from earlier versions are rejected.
 
-`lock-guard sign`, `approve` and `run` reject duplicate options. The `run` command preserves repeated job arguments after `--`.
+`jail policy sign`, `jail policy approve` and `jail -a` reject duplicate scope options. The grant request preserves repeated job arguments after `--`.
 
 The resolved executable and its parent directories must be owned by root and protected against group and other writes. The launcher hashes the open file as the job user and executes that descriptor. Native programs retain the requested invocation name. For a shebang script, Linux passes a descriptor path such as `/dev/fd/3` to the interpreter. The read-only script descriptor survives exec. Scripts that locate assets using their own file name may behave differently. The launcher never retries by path.
 
 ```sh
-sudo /usr/local/bin/allow-network --user alice --cwd /home/alice --ip 192.168.50.20 \
-  --port 8080 --proto tcp --seconds 30 -- /usr/bin/curl http://192.168.50.20:8080/
+sudo /usr/local/bin/jail -a 192.168.50.20:8080 --user alice --cwd /home/alice \
+  --proto tcp --seconds 30 -- /usr/bin/curl http://192.168.50.20:8080/
 ```
 
-The client passes this request to `lock-guard run`. The guard verifies its active policy and creates a transient service that waits for approval. Copy the challenge to the owner's machine. Enter the active policy digest saved from the signer. A staged revision may differ from the running one.
+The client submits this request to the private guard. This example grants network access without file isolation. The guard verifies its active policy and creates a transient service that waits for approval. Copy the challenge to the owner's machine. Enter the active policy digest saved from the signer. A staged revision may differ from the running one.
 
 ```sh
 read -r POLICY
-./lock-guard approve --host "$HOST" --policy "$POLICY" --key "$HOME/.ssh/lock-jobs"
+../jail policy approve --host "$HOST" --policy "$POLICY" --key "$HOME/.ssh/lock-jobs"
 ```
 
 Review the fields, paste the signature alone on one line and press Enter within 150 seconds. Partial input does not extend the deadline. Both `sign` and `approve` display the review and confirmation on the controlling terminal even when stdout is redirected. Standard output contains only the policy digest line or the job signature. The worker consumes the approval before modifying the set. If the outcome is unclear, investigate before making another request. The signing machine opens no general session and keeps its passphrase local.
@@ -223,12 +226,12 @@ Persistent changes take effect on the next trusted boot. Use the digest from you
 
 ```sh
 read -r PREVIOUS
-./lock-guard sign --host "$HOST" --revision 2 --previous "$PREVIOUS" \
+../jail policy sign --host "$HOST" --revision 2 --previous "$PREVIOUS" \
   --key "$HOME/.ssh/lock-admin" --grants "$HOME/.ssh/lock-jobs.pub" \
   --rules guard.nft --out policy-2.json
 ```
 
-To disable the guard, use `--disable` in place of `--rules guard.nft` in the next revision. The signer requires the administration key and the confirmation `DISABLE`. Transfer, check and stage the signed package as before. Staging leaves the running table in place until reboot. On the disabling boot, the boot unit completes and lets the network manager start without creating a guard table. Expect `status` and job grants to fail then. Verify the replacement firewall before disabling the guard.
+To disable the guard, use `--disable` in place of `--rules guard.nft` in the next revision. The signer requires the administration key and the confirmation `DISABLE`. Transfer, check and stage the signed package as before. Staging leaves the running table in place until reboot. On the disabling boot, the boot unit completes and lets the network manager start without creating a guard table. Expect `jail check` and job grants to fail then. Verify the replacement firewall before disabling the guard.
 
 The socket offers no password-based unlock or general live rule editor. To restore older rules, sign their contents again at a higher revision. Changing a key's passphrase cannot revoke existing copies of that key. If the administration key is lost or needs replacement, regain control of the host, review the history and enroll again in a trusted offline environment.
 
@@ -239,20 +242,20 @@ The IPv6 input and output rules change the signed engine digest. Existing instal
 Any change to `engine.nft`, including a comment, changes its digest. Plan the upgrade on a disconnected test VM with console access. Keep a backup of the old build, signed policy and revision record together.
 
 1. On the trusted signer, review the new engine and sign the next revision with that build. Use the previous policy digest from your independent record.
-2. Install the matching build on the isolated VM. Keep its enrollment and revision record intact. Run `check` and `stage` on the new signed package before rebooting.
+2. Install the matching build on the isolated VM. Keep its enrollment and revision record intact. Run `jail policy check` and `jail policy stage` on the new signed package before rebooting.
 3. Verify the new revision with `identity`, then repeat the boot and ownership checks in section 5 before reconnecting.
 
-During this transition, `check` and `stage` verify the previous signature and revision against the local record. Only that previous revision may reference the old engine. Boot, `identity` and live checks still reject a policy whose engine differs from the installed file. Staging alone never switches the running policy.
+During this transition, `jail policy check` and `jail policy stage` verify the previous signature and revision against the local record. Only that previous revision may reference the old engine. Boot, `identity` and live checks still reject a policy whose engine differs from the installed file. Staging alone never switches the running policy.
 
 ## 8. Troubleshooting, recovery and removal
 
-`lock-guard status` verifies ownership and static rules. To check temporary entries and their remaining lifetimes, inspect both sets on the active host. Match the destination, port and job cgroup. Other jobs may have their own entries.
+`jail check` verifies ownership and static rules. To check temporary entries and their remaining lifetimes, inspect both sets on the active host. Match the destination, port and job cgroup. Other jobs may have their own entries.
 
 ```sh
 sudo /usr/sbin/nft -n list set inet lock_guard tcp4
 sudo /usr/sbin/nft -n list set inet lock_guard udp4
 sudo journalctl -b -u lock-guard-boot.service -u lock-guard.socket -u lock-guard.service --no-pager
-sudo /usr/local/sbin/lock-guard identity
+sudo /usr/local/bin/jail policy identity
 ```
 
 | Symptom | Response |
@@ -261,16 +264,16 @@ sudo /usr/local/sbin/lock-guard identity
 | Compilation failure or missing feature | Check the kernel, nft version, owner rules and system restrictions. Never fall back to an unowned table. |
 | Lost ownership, socket mismatch or missing worker receipt | Disconnect the network externally, preserve the logs and recover through a trusted boot. Avoid restarting the socket to regain ownership on a live system. |
 | Failure after table creation | A persistent table may remain without an owner. The guard leaves it in place. Keep the network isolated and use the recovery console. |
-| Interrupted `stage` | Keep the network isolated. Compare the signed package against independent records. Retry `check` and `stage` with the same package if the policy was written but the ledger was interrupted. For an existing revision the guard verifies the saved predecessor against the ledger and checks the successor again. Boot never uses that backup. If verification fails, restore a matching backup in isolation. |
+| Interrupted `stage` | Keep the network isolated. Compare the signed package against independent records. Retry `jail policy check` and `jail policy stage` with the same package if the policy was written but the ledger was interrupted. For an existing revision the guard verifies the saved predecessor against the ledger and checks the successor again. Boot never uses that backup. If verification fails, restore a matching backup in isolation. |
 
 Closing the last reference to the socket releases ownership even if the table remains. Avoid stopping or restarting the socket unit during routine maintenance. Never flush the entire firewall. If boot fails, isolate the network externally and start from trusted recovery media. Save every affected file before attempting repairs. Restore a matching set of rules, revision record, key and program, or restore the clean pre-test snapshot. A snapshot may restore stale revisions. Check the latest independent record before reconnecting.
 
-For normal removal, sign and stage a disable revision, complete that boot and confirm that the table is absent and a replacement firewall works. Remove only the drop-in you installed for the network manager. Disable the boot unit and stop the socket as shown below. Back up and review the following dedicated files before removing them. Preserve the revision history and keys throughout service.
+For normal removal, sign and stage a disable revision, complete that boot and confirm that the table is absent and a replacement firewall works. Remove only the drop-in you installed for the network manager. Disable the boot unit and stop the socket as shown below. Back up the following files. The uninstaller removes only the network files recorded by the installer and preserves enrollment, keys and policy history.
 
 | Path | Purpose |
 | --- | --- |
-| `/usr/local/bin/allow-network` | Request-only client |
-| `/usr/local/sbin/lock-guard` and `/usr/local/lib/lock-guard/` | Symlink, executable, modules and engine |
+| `/usr/local/bin/jail` | Unified launcher retained on removal |
+| `/usr/local/lib/lock-guard/` | Private helper, modules, engine and installation receipt |
 | `/etc/systemd/system/lock-guard{.socket,.service,-boot.service}` | Three system units |
 | `/etc/lock-guard/identity.json` and `/etc/lock-guard/next.json` | Enrollment identity and next-boot package |
 | `/etc/lock-guard/enrolling.json` | Pending identity during first enrollment only. Published as `identity.json` after the initial ledger is durable. |
@@ -283,7 +286,11 @@ Run these maintenance commands only after confirming the disabled state and remo
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl disable lock-guard-boot.service
-sudo systemctl stop lock-guard.socket
+sudo systemctl stop lock-guard.socket lock-guard-boot.service
+sudo /usr/local/bin/jail uninstall
+sudo systemctl daemon-reload
 ```
+
+Removal refuses active units, a remaining guard table, a pending apply revision, or changed managed files. It never stops services or edits live rules itself. To reinstall after removal, run `sudo ../jail install` from the guard directory of the reviewed checkout.
 
 An unrestricted root account can replace root-owned files. The local revision record detects replacement of the policy file alone. Detecting replacement of both files or rollback of the entire disk requires a separate rollback-resistant reference. This build has no integrated verified boot, hardware counter, continuous monitor or automatic network shutdown on loss of ownership.

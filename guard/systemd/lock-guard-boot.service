@@ -8,7 +8,7 @@ Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/lock-guard _start
+ExecStart=/usr/local/lib/lock-guard/lock-guard _start
 RemainAfterExit=yes
 TimeoutStartSec=180s
 UMask=0077

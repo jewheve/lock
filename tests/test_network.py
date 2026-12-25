@@ -1,4 +1,4 @@
-"""Request-only client tests. Live admission runs in the disconnected boot lab."""
+"""Unified jail CLI tests. Live admission runs in the disconnected boot lab."""
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
@@ -12,9 +12,9 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
-CLIENT = ROOT / 'allow-network'
-GUARD = '/usr/local/sbin/lock-guard'
-BOX = '/usr/local/bin/sandbox'
+CLIENT = ROOT / 'jail'
+GUARD = '/usr/local/lib/lock-guard/lock-guard'
+BOX = '/usr/local/bin/jail'
 ENDPOINT = ['--ip', '192.0.2.20', '--port', '8080']
 COMMAND = ['/usr/bin/echo', 'two words', '--status', '$HOME']
 LIVE = [*ENDPOINT, '--', *COMMAND]
@@ -22,7 +22,8 @@ LIVE = [*ENDPOINT, '--', *COMMAND]
 
 class Requests(unittest.TestCase):
     def setUp(self):
-        self.main = runpy.run_path(str(CLIENT))['main']
+        self.dispatch = runpy.run_path(str(CLIENT))['main']
+        self.main = lambda args: self.dispatch(['-a', *args])
         self.exec = self.enterContext(patch.object(os, 'execv'))
         self.uid = self.enterContext(patch.object(os, 'getuid', return_value=1000))
         self.euid = self.enterContext(patch.object(os, 'geteuid', return_value=1000))
@@ -41,6 +42,59 @@ class Requests(unittest.TestCase):
         return [GUARD, 'run', '--user', 'alice', *ENDPOINT,
                 '--proto', proto, '--seconds', seconds, '--cwd', os.getcwd(), '--', *command]
 
+    def test_endpoint_and_alias_request_only_the_program(self):
+        for option in ('-a', '--allow-only'):
+            with self.subTest(option=option), redirect_stdout(io.StringIO()) as output:
+                self.dispatch([option, '192.0.2.20:8080', '--preview', '--seconds', '60',
+                               '--', *COMMAND, 'install', '-a', '--network', 'host'])
+                job = json.loads(output.getvalue())
+                self.assertEqual((job['ip'], job['port'], job['seconds']), ('192.0.2.20', 8080, 60))
+                self.assertEqual(job['argv'], [*COMMAND, 'install', '-a', '--network', 'host'])
+        self.exec.assert_not_called()
+        self.access.assert_not_called()
+
+    def test_no_ambiguous_grants(self):
+        for bad in ('192.0.2.20', '192.0.2.20:', '192.0.2.20:8:3', '::1:80', 'example.org:80',
+                    '127.0.0.1:80', '192.0.2.20:0', '192.0.2.20:65536', '192.0.2.20:+1'):
+            with self.subTest(bad=bad):
+                self.refuse([bad, '--', *COMMAND], 'error:')
+        self.refuse(['192.0.2.20:8080', *LIVE], 'duplicate option')
+        self.refuse(['192.0.2.20:8080', '--file', 'doc', '--', *COMMAND], 'unrecognized')
+        self.refuse(['--', *COMMAND], 'required')
+        self.access.assert_not_called()
+
+    def test_check_only_queries_network_and_has_no_arguments(self):
+        self.dispatch(['check'])
+        self.exec.assert_called_once_with(GUARD, [GUARD, 'status'])
+        self.exec.reset_mock()
+        for args in (['check', 'file'], ['check', '--network', 'host'], ['--check'],
+                     ['install', 'curl'], ['uninstall', '-a'], ['policy', '_start'], ['policy', 'run']):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.dispatch(args)
+        self.access.return_value = False
+        with self.assertRaisesRegex(SystemExit, 'not installed'):
+            self.dispatch(['check'])
+        self.exec.assert_not_called()
+
+    def test_reserved_words_only_select_the_mode_at_the_start(self):
+        with patch.dict(self.dispatch.__globals__, run=Mock(return_value=42)):
+            launch = self.dispatch.__globals__['run']
+            for cmd in ('install', 'uninstall', 'check', 'policy', '-a'):
+                self.assertEqual(self.dispatch(['--', cmd, '-a', 'check']), 42)
+                launch.assert_called_with([cmd, '-a', 'check'], [], 120, False, None, False, 'offline')
+            self.dispatch(['-w', 'some-app', '-a', 'check'])
+            launch.assert_called_with(['some-app', '-a', 'check'], [], 120, True, None, False, 'offline')
+        self.exec.assert_not_called()
+        self.access.assert_not_called()
+
+    def test_policy_dispatch_uses_only_approved_operations(self):
+        self.dispatch(['policy', 'check', 'signed.json'])
+        self.exec.assert_called_once_with(GUARD, [GUARD, 'check', 'signed.json'])
+        self.exec.reset_mock()
+        self.dispatch(['policy', 'sign', '--help'])
+        signer = str(ROOT / 'guard' / 'lock-guard')
+        self.exec.assert_called_once_with(signer, [signer, 'sign', '--help'])
+
     def test_root_submits_only_run_and_preserves_argv(self):
         self.uid.return_value = self.euid.return_value = 0
         self.main(['--user', 'alice', *LIVE])
@@ -58,7 +112,8 @@ class Requests(unittest.TestCase):
                                           *self.expected(proto='udp', seconds='10')])
 
     def test_both_sandbox_forms_submit_the_same_command(self):
-        for args in (['--boxed', *LIVE], [*ENDPOINT, 'sandbox', '--network', 'host', *COMMAND]):
+        for args in (['192.0.2.20:8080', '--', 'jail', '--network', 'host', *COMMAND],
+                     [*ENDPOINT, '--', BOX, '--network', 'host', *COMMAND]):
             self.exec.reset_mock()
             self.main(args)
             self.exec.assert_called_once_with('/usr/bin/doas', ['/usr/bin/doas',
@@ -68,8 +123,7 @@ class Requests(unittest.TestCase):
         for tail, message in [
                 ([], 'provide a sandbox program'),
                 (['--file', 'input', '--'], 'provide a sandbox program'),
-                (['--seconds', '20', 'allow-network', '--help'], 'nested allow-network'),
-                (['--', 'allow-network'], 'nested allow-network'),
+                (['--seconds', '20', '-a', '192.0.2.1:80', 'true'], 'unrecognized arguments'),
                 (['--file', 'input'] * 8 + ['--file-as', 'more', '/work/doc', 'true'], 'maximum 8'),
                 (['--network=offline', 'true'], 'duplicate option --network'),
                 (['--seconds', '2', '--seconds=3', 'true'], 'duplicate option --seconds'),
@@ -78,8 +132,8 @@ class Requests(unittest.TestCase):
                 (['--file-as', 'input'], 'expected 2 arguments')]:
             for mode in ([], ['--preview']):
                 with self.subTest(tail=tail, mode=mode), redirect_stdout(io.StringIO()):
-                    self.refuse([*mode, *ENDPOINT, '--', 'sandbox', '--network', 'host', *tail], message)
-        self.refuse(['--boxed', *ENDPOINT, '--', '--network', 'host', 'echo'], 'duplicate option')
+                    self.refuse([*mode, *ENDPOINT, '--', 'jail', '--network', 'host', *tail], message)
+        self.refuse(['--boxed', *LIVE], 'unrecognized arguments')
         self.access.assert_not_called()
 
     def test_sandbox_preflight_preserves_program_arguments(self):
@@ -90,7 +144,7 @@ class Requests(unittest.TestCase):
             with self.subTest(separator=separator), redirect_stdout(io.StringIO()) as output:
                 self.main(['--preview', *ENDPOINT, '--', *command])
                 self.assertEqual(json.loads(output.getvalue())['argv'], command)
-        command = [BOX, '--network', 'host', '--exec-file', 'allow-network', '--help']
+        command = [BOX, '--network', 'host', '--exec-file', 'install', '--help']
         with redirect_stdout(io.StringIO()) as output:
             self.main(['--preview', *ENDPOINT, '--', *command])
             self.assertEqual(json.loads(output.getvalue())['argv'], command)
@@ -108,7 +162,7 @@ class Requests(unittest.TestCase):
 
     def test_explicit_network_and_directory(self):
         for opt in ([], ['--network', 'loopback'], ['--network=offline']):
-            self.refuse([*ENDPOINT, 'sandbox', *opt, 'true'], 'sandbox --network host')
+            self.refuse([*ENDPOINT, 'jail', *opt, 'true'], 'jail --network host')
         for cwd in ('.', 'relative', '/home/../usr'):
             self.refuse(['--cwd', cwd, *LIVE], 'absolute job directory')
         self.refuse(['--preview', *ENDPOINT, '--', '/usr/bin/true', *['x'] * 128], '128 arguments')
@@ -127,7 +181,7 @@ class Requests(unittest.TestCase):
         self.access.assert_not_called()
 
     def test_oversized_unicode_request_stops_before_authentication(self):
-        command = ['sandbox', '--network', 'host']
+        command = ['jail', '--network', 'host']
         for i in range(6):
             command.extend(['--file', 'تقرير' * 15 + str(i) + '.pdf'])
         command.append('true')
@@ -153,7 +207,7 @@ class Requests(unittest.TestCase):
 
     def test_missing_guard_or_local_authorization_stops(self):
         self.access.return_value = False
-        self.refuse(LIVE, 'lock-guard unavailable', usage=False)
+        self.refuse(LIVE, 'network guard unavailable', usage=False)
         self.access.side_effect = lambda path, mode: path == GUARD
         self.refuse(LIVE, 'doas or sudo required', usage=False)
 
@@ -190,7 +244,7 @@ class Requests(unittest.TestCase):
     def test_account_selection(self):
         self.refuse(['--user', 'bob', *LIVE], 'own account')
         self.euid.return_value = 0
-        self.refuse(LIVE, 'setuid')
+        self.refuse(LIVE, 'setuid', usage=False)
         self.uid.return_value = 0
         for opt in ([], ['--user', 'root'], ['--user', '0']):
             self.refuse([*opt, *LIVE], 'non-root job account')
@@ -215,7 +269,7 @@ class Requests(unittest.TestCase):
 class CommandLine(unittest.TestCase):
     def test_real_preview_and_command_resolution(self):
         user = ['--user', 'alice'] if os.getuid() == 0 else []
-        result = subprocess.run([CLIENT, '--preview', *user, *ENDPOINT, '--', 'echo', '--lock'],
+        result = subprocess.run([CLIENT, '-a', '--preview', *user, *ENDPOINT, '--', 'echo', '--lock'],
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['argv'], ['/usr/bin/echo', '--lock'])

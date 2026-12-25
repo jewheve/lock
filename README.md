@@ -1,34 +1,40 @@
 # lock
 
-**lock is a command-line toolkit for controlling which files and network destinations a Linux program can access.** The sandbox starts offline. Share a read-only copy of a document without exposing your home directory. If a job needs network access, the guard can approve a signed request for temporary IPv4 access.
+**`jail` controls which files and network destinations a Linux program can access.** By default it runs the program and its children in an offline sandbox. You can share a read-only copy of a document or request temporary IPv4 access for one job.
 
-**lock is not a VM or a replacement for one.** It complements VM isolation and can run independently on Linux.
+> **Project name**
+> I’ll rename this project to `jail` and move it once I finish development and consider it ready for production. Until then, the repository stays at [jewheve/lock](https://github.com/jewheve/lock). The command is already called `jail`.
 
-| Tool | What it does |
+| Command | What it does |
 | --- | --- |
-| [`sandbox`](#try-the-sandbox) | Isolates a program and its children. Works without the network guard. |
-| [`allow-network`](#preview-a-network-grant-without-privileges) | Previews or requests access to one IPv4 address, port and protocol for a limited time. |
-| [`lock-guard`](guard/README.md) | Enforces the host firewall policy and verifies signed requests. |
+| [`jail PROGRAM`](#try-the-sandbox) | Isolate a program and its children. Works without the network guard. |
+| `jail -w PROGRAM` | Allow a sandboxed program to use Wayland. |
+| [`jail -a IP:PORT -- PROGRAM`](#preview-a-network-grant-without-privileges) | Request a signed network grant **without sandboxing the program**. |
+| [`jail install`](guard/README.md#3-install-the-files-without-activating-the-guard) | Install network protection from the checkout. Activation is a separate step. |
+| [`jail check`](guard/README.md#5-test-boot-and-verify-ownership) | Verify the active **network** policy and owner socket only. |
+| [`jail uninstall`](guard/README.md#8-troubleshooting-recovery-and-removal) | Remove inactive network components. Keep the launcher and policy history. |
+| [`jail policy`](guard/README.md#4-edit-and-sign-native-nftables-rules) | Manage enrollment, signed revisions and approvals. |
 
 > [!WARNING]
 > **Experimental.** Activating the guard can cut off remote access. The default policy [blocks IPv6](NETWORK-GUARD.md#ipv6-policy), including `::1`. Test the guard only in a disposable VM with console access and a tested snapshot. [Upgrading an existing installation?](#migrating-older-installations)
 
 ## Try the sandbox
 
-From the repository root, run these commands as a **non-root user**. They leave the host firewall unchanged.
+From the repository root, run this command as a **non-root user**. It leaves the host firewall unchanged.
 
 ```sh
-./sandbox --check
-./sandbox --file README.md head -n 1 /in/README.md
+./jail --file README.md head -n 1 /in/README.md
 ```
 
-The first command checks isolation. The second prints `# lock` from a private copy of this file. If isolation fails, the launcher stops.
+This prints `# lock` from a private copy of this file. The launcher checks confinement before every launch and stops if it fails. It shares the host kernel. Use a disposable VM when you need a separate kernel.
 
-If the final launch fails, `sandbox` names the program and returns 127 for a missing program or interpreter, or 126 for other execution errors. A running program can return the same codes. Check the diagnostic on stderr.
+Only the first argument selects a network command. To sandbox a program named `install`, `check`, `uninstall` or `policy`, put `--` first, as in `./jail -- install --help`.
+
+If the final launch fails, `jail` names the program and returns 127 for a missing program or interpreter, or 126 for other execution errors. A running program can return the same codes. Check the diagnostic on stderr.
 
 The sandbox needs x86-64 or AArch64 Linux, merged `/usr`, user namespaces, `openat2`, `/usr/bin/python3`, non-setuid Bubblewrap at `/usr/bin/bwrap` and `libseccomp.so.2`.
 
-To let a graphical application use the display, pass `-w` or `--wayland` before the program name, as in `./sandbox -w chromium --ozone-platform=wayland`. This experimental option supports **Wayland only** and requires Landlock ABI 6 or newer. X11 is unsupported.
+To let a graphical application use the display, pass `-w` or `--wayland` before the program name, as in `./jail -w chromium --ozone-platform=wayland`. This experimental option supports **Wayland only** and requires Landlock ABI 6 or newer. X11 is unsupported.
 
 When testing in a container, use an init process that [reaps exited children](https://github.com/containers/bubblewrap/issues/587), such as Docker's `--init`. Otherwise, repeated runs can leave defunct processes that count toward the user's process limit.
 
@@ -37,7 +43,7 @@ When testing in a container, use an init process that [reaps exited children](ht
 Use `--file` to copy a file to `/in/` under its original name. Use `--file-as` for hidden files or to choose an absolute path inside the sandbox.
 
 ```sh
-./sandbox --file README.md --file-as SECURITY.md /work/security.md \
+./jail --file README.md --file-as SECURITY.md /work/security.md \
   wc -l /in/README.md /work/security.md
 ```
 
@@ -55,7 +61,7 @@ The program can read the entire copy, including embedded metadata. It cannot edi
 
 ### Choose a network mode
 
-Put sandbox options before the program. Use `--network`, `--bundle` and `--seconds` at most once each. You can repeat `--file` and `--file-as`. Run `./sandbox --help` for all options.
+Put sandbox options before the program. Use `--network`, `--bundle` and `--seconds` at most once each. You can repeat `--file` and `--file-as`. Run `./jail --help` for all options.
 
 | Option | Network access |
 | --- | --- |
@@ -81,19 +87,21 @@ Only host mode imports the host's IPv4 DNS servers and CA bundle when available.
 This prints a JSON request for 20 seconds of TCP access. It does **not** run curl, connect to the destination or contact a guard or signer.
 
 ```sh
-./allow-network --preview --ip 10.0.0.20 --port 8080 --seconds 20 \
+./jail -a 10.0.0.20:8080 --preview --seconds 20 \
   -- /usr/bin/curl http://10.0.0.20:8080/
 ```
 
-TCP is the default. Use `--proto udp` for UDP. Grants last 10–7,200 seconds and default to 600. Run `./allow-network --help` for all options.
+`-a` (also `--allow-only`) requests one signed exception for a numeric IPv4 address and port. The program keeps its ordinary file access. Existing firewall permissions still apply. Without `--preview`, the request requires an active guard and signed approval. It fails without launching the program if verification fails.
+
+TCP is the default. Use `--proto udp` for UDP. Grants last 10–7,200 seconds and default to 600. Run `./jail -a --help` for all options.
 
 Keep secrets out of arguments. A preview can reject oversized requests early. The guard checks the final 3,000-byte limit after adding the job details.
 
-For a sandboxed job, specify the grant duration before `--` and the sandbox time limit after `sandbox --network host`. They default to 600 and 120 seconds respectively.
+For a sandboxed job, specify the grant duration before `--` and the sandbox time limit after `jail --network host`. They default to 600 and 120 seconds respectively.
 
 ```sh
-./allow-network --preview --ip 10.0.0.20 --port 8080 --seconds 30 \
-  -- sandbox --network host --seconds 20 curl http://10.0.0.20:8080/
+./jail -a 10.0.0.20:8080 --preview --seconds 30 \
+  -- jail --network host --seconds 20 curl http://10.0.0.20:8080/
 ```
 
 The client checks launcher option syntax and requires a program before asking for approval. It leaves the program's arguments unchanged. Only the launcher checks file paths, file contents and the runtime environment.
@@ -102,13 +110,15 @@ The client checks launcher option syntax and requires a program before asking fo
 
 1. In the test VM, follow the [installation and recovery guide](guard/README.md). The default policy allows IPv4 loopback and [tracked replies](NETWORK-GUARD.md#host-connections-and-replies).
 2. Verify the active guard, then [request a signed grant](guard/README.md#6-grant-temporary-access-to-one-job) from a local terminal. The client cannot activate the guard. The program starts only after approval and verification.
-3. To isolate files too, install the reviewed launcher at `/usr/local/bin/sandbox` and use `-- sandbox --network host curl …` after the grant options.
+3. To isolate files too, use the installed launcher at `/usr/local/bin/jail` with `-- jail --network host curl …` after the grant options.
 
 **A [network grant](ARCHITECTURE.md#how-a-grant-works) leaves file access unchanged.** Existing firewall permissions still apply. The program can send anything it can read to an allowed destination.
 
 ### Migrating older installations
 
-Finish active jobs and back up the tools, signed policy and revision ledger together. Retire the old combined client using its matching recovery procedure. Upgrade the signer, guard, client and sandbox together. Obtain fresh `lock-job-v2` approvals.
+Replace `sandbox PROGRAM` with `jail PROGRAM` and `allow-network --ip IP --port PORT` with `jail -a IP:PORT`. Use `jail check` for the former network guard status operation. The old launcher’s `--check` probe now runs only in the test suite.
+
+Finish active jobs and back up the tools, signed policy and revision ledger together. Follow the previous release’s signed disable and removal procedure before replacing an unmanaged installation. Retire its public commands and unit files, preserving enrollment and history. Install the new build from a trusted checkout and update the trusted signer. Obtain fresh `lock-job-v2` approvals because the launcher's path and digest have changed.
 
 **Upgrading from before IPv6 enforcement?** [Sign and stage the new engine revision](guard/README.md#upgrading-the-fixed-engine) before rebooting.
 

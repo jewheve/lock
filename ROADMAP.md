@@ -2,13 +2,13 @@
 
 The features below are proposals. The [sandbox guide](README.md#try-the-sandbox) and [guard guide](guard/README.md) describe what works today.
 
-Support for graphical applications in `sandbox` will remain **Wayland only**. X11 support is outside the scope of `lock`.
+Support for graphical applications in `jail` will remain **Wayland only**. X11 support is outside the scope of `lock`.
 
 ## Isolated Wayland sessions
 
 Keep display access off by default. Today, [`-w` / `--wayland`](README.md#try-the-sandbox) shares the selected Wayland socket with the application. The planned isolated mode will create a private display for each job.
 
-Run each component in a separate `sandbox` with its own mount and PID namespaces and seccomp policy. Keep the four commands independently runnable. A trusted supervisor should start them as one job and pass only the descriptors each needs. Use standard Wayland and RFB over local Unix sockets.
+Run each component in a separate sandbox with its own mount and PID namespaces and seccomp policy. Keep the four commands independently runnable. A trusted supervisor should start them as one job and pass only the descriptors each needs. Use standard Wayland and RFB over local Unix sockets.
 
 | Component | Access required |
 | --- | --- |

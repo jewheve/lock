@@ -12,7 +12,7 @@ StartLimitBurst=32
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/lock-guard _worker
+ExecStart=/usr/local/lib/lock-guard/lock-guard _worker
 RemainAfterExit=no
 TimeoutStartSec=80s
 UMask=0077

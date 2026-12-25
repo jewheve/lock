@@ -1,8 +1,8 @@
 # Network guard
 
-The guard controls which network connections the host permits by default. It covers background services, ordinary applications and programs running as root, including those launched outside `sandbox`. For example, a workstation can keep Internet access blocked all day while allowing one approved job to connect for 20 seconds.
+The guard controls which network connections the host permits by default. It covers background services, ordinary applications and programs running as root, including those launched outside `jail`. For example, a workstation can keep Internet access blocked all day while allowing one approved job to connect for 20 seconds.
 
-**`lock-guard` is the only network guard.** The [request client](allow-network) submits one job to `lock-guard run`. The guard verifies the live policy, checks the signed approval and manages the timed grant. See the [guard guide](guard/README.md) and [open release gates](guard/ACCEPTANCE.md).
+**The private `lock-guard` helper enforces network policy.** The [request client](jail) submits one job to `lock-guard run`. The guard verifies the live policy, checks the signed approval and manages the timed grant. See the [guard guide](guard/README.md) and [open release gates](guard/ACCEPTANCE.md).
 
 ## IPv6 policy
 
@@ -10,19 +10,19 @@ The project and all its tools are designed for IPv4 only. The default policy den
 
 | Tool | Current enforcement |
 | --- | --- |
-| `allow-network` | Rejects IPv6 destinations. All packet filtering belongs to `lock-guard`. |
+| `jail -a` | Rejects IPv6 destinations. All packet filtering belongs to `lock-guard`. |
 | `lock-guard` | The active [engine](guard/engine.nft) drops IPv6 first in both host hooks. Tracked replies, owner rules, loopback and grants cannot override these drops. |
-| `sandbox` | Both CLI and GUI deny creation of `AF_INET6` sockets before the program runs. Descendants inherit the filter. The generated resolver file contains only IPv4 servers. |
+| `jail` | Both CLI and GUI deny creation of `AF_INET6` sockets before the program runs. Descendants inherit the filter. The generated resolver file contains only IPv4 servers. |
 
-The standalone guard covers local input and output in its network namespace. The owner controls forwarded packets separately. Only `sandbox --network host` shares the host network. Offline mode denies new IPv4 and IPv6 sockets. Loopback mode uses a private IPv4 loopback interface. Its socket filter cannot revoke a socket passed by another process, for example through GUI IPC. Use an active guard for host-wide packet filtering.
+The standalone guard covers local input and output in its network namespace. The owner controls forwarded packets separately. Only `jail --network host` shares the host network. Offline mode denies new IPv4 and IPv6 sockets. Loopback mode uses a private IPv4 loopback interface. Its socket filter cannot revoke a socket passed by another process, for example through GUI IPC. Use an active guard for host-wide packet filtering.
 
 ## Responsibilities
 
 | Component | Responsibility | Dependency |
 | --- | --- | --- |
 | `lock-guard` | Enforce the host policy, verify approval for exceptions, and apply and revoke temporary grants. | Can enforce the baseline without the grant client or sandbox. |
-| `allow-network` | Request a temporary exception for one job and present its scope for approval. | A live grant requires an active, verified guard. Preview works offline. The trusted signer uses `lock-guard approve`. |
-| `sandbox` | Restrict one program and its children, including their access to the network. | Can run independently. Its restrictions still apply to an approved job. |
+| `jail -a` | Request a temporary exception for one job and present its scope for approval. | A live grant requires an active, verified guard. Preview works offline. The trusted signer uses `jail policy approve`. |
+| `jail` | Restrict one program and its children, including their access to the network. | Can run independently. Its restrictions still apply to an approved job. |
 
 If the guard is inactive or its state cannot be verified, the client must explain why it cannot proceed and stop before launching the program. Requesting a grant must never activate the guard or change the host defaults. The guard keeps enforcing its policy when the client exits.
 

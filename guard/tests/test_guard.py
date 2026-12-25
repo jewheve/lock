@@ -315,7 +315,7 @@ with open(sys.argv[2], 'rb') as stream:
         self.assertEqual(out, b'chosen-name')
 
     def test_sandbox_shebang_runs_by_descriptor(self):
-        out = self.launch(BASE.parent/'sandbox', ['/usr/local/bin/sandbox', '--help'])
+        out = self.launch(BASE.parent/'jail', ['/usr/local/bin/jail', '--help'])
         self.assertIn(b'--network', out)
 
 
@@ -360,8 +360,8 @@ class Scope(unittest.TestCase):
         # Two quick admissions and releases plus a status probe must fit.
         self.assertGreaterEqual(writer['Unit'].getint('StartLimitBurst'), 7)
         self.assertEqual(writer['Service']['RemainAfterExit'], 'no')
-        self.assertEqual(writer['Service']['ExecStart'], '/usr/local/sbin/lock-guard _worker')
-        self.assertEqual(boot['Service']['ExecStart'], '/usr/local/sbin/lock-guard _start')
+        self.assertEqual(writer['Service']['ExecStart'], '/usr/local/lib/lock-guard/lock-guard _worker')
+        self.assertEqual(boot['Service']['ExecStart'], '/usr/local/lib/lock-guard/lock-guard _start')
         self.assertNotIn('Install', writer)
         self.assertNotIn('Install', sock)
 
@@ -371,21 +371,21 @@ class Scope(unittest.TestCase):
             for _ in range(2):
                 sp.run(['/usr/bin/make', '-C', BASE, 'DESTDIR='+d, 'install'],
                        capture_output=True, check=True, env=dict(p.ENV, TMPDIR=d))
-                self.assertEqual(os.readlink(dest/'usr/local/sbin/lock-guard'),
-                                 '/usr/local/lib/lock-guard/lock-guard')
+                self.assertFalse(os.path.lexists(dest/'usr/local/sbin/lock-guard'))
+                self.assertFalse((dest/'usr/local/bin/allow-network').exists())
             installed = dest / 'usr/local/lib/lock-guard/lock-guard'
             self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
             self.assertEqual((dest/'etc/lock-guard').stat().st_mode & 0o777, 0o700)
             self.assertFalse(list((dest/'etc/systemd/system').glob('*.wants')))
             self.assertFalse(list((dest/'etc/lock-guard').iterdir()))
             self.assertIn(b'enroll', sp.check_output([str(installed), '--help'], env=p.ENV))
-            client = dest/'usr/local/bin/allow-network'
-            self.assertEqual(client.read_bytes(), (BASE.parent/'allow-network').read_bytes())
-            self.assertIn(b'--preview', sp.check_output([str(client), '--help'], env=p.ENV))
+            client = dest/'usr/local/bin/jail'
+            self.assertEqual(client.read_bytes(), (BASE.parent/'jail').read_bytes())
+            self.assertIn(b'--preview', sp.check_output([str(client), '-a', '--help'], env=p.ENV))
 
     def test_install_preserves_unrelated_dangling_symlink(self):
         with tempfile.TemporaryDirectory(dir=BASE) as d:
-            link = Path(d)/'usr/local/sbin/lock-guard'
+            link = Path(d)/'usr/local/bin/jail'
             link.parent.mkdir(parents=True)
             link.symlink_to('missing-program')
             result = sp.run(['/usr/bin/make', '-C', BASE, 'DESTDIR='+d, 'install'],
@@ -393,7 +393,7 @@ class Scope(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b'Refusing to replace', result.stderr)
             self.assertEqual(os.readlink(link), 'missing-program')
-            self.assertFalse((Path(d)/'usr/local/bin/allow-network').exists())
+            self.assertFalse((Path(d)/'usr/local/lib/lock-guard/lock-guard').exists())
 
     def test_install_preserves_client_needed_by_old_running_installation(self):
         with tempfile.TemporaryDirectory(dir=BASE) as d:
@@ -404,7 +404,7 @@ class Scope(unittest.TestCase):
                             capture_output=True, env=dict(p.ENV, TMPDIR=d))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b'Retire the previous', result.stderr)
-            self.assertFalse((Path(d)/'usr/local/bin/allow-network').exists())
+            self.assertFalse((Path(d)/'usr/local/lib/lock-guard/lock-guard').exists())
 
     def test_untrusted_admin_action_not_dispatched(self):
         with patch.object(r, 'check_live', return_value={}), patch.object(r,'activate') as activate:

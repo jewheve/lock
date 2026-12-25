@@ -21,7 +21,7 @@ import time
 import unittest
 
 
-SANDBOX = Path(__file__).resolve().parents[1] / 'sandbox'
+SANDBOX = Path(__file__).resolve().parents[1] / 'jail'
 BOX = runpy.run_path(str(SANDBOX))
 TIMEOUT = 5
 

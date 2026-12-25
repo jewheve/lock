@@ -13,8 +13,57 @@ import unittest
 from unittest.mock import Mock, patch
 
 
-SANDBOX = Path(__file__).resolve().parents[1] / 'sandbox'
+SANDBOX = Path(__file__).resolve().parents[1] / 'jail'
 
+
+PROBE = r"""
+import os,socket,ctypes,errno,resource
+def test(condition,name):
+    if not condition:
+        raise SystemExit('FAILED: '+name)
+    print('OK',name)
+test(os.getuid()!=0 and os.environ['HOME']=='/home/box' and os.getcwd()=='/home/box','identity and private home')
+test(not any(os.path.exists(p) for p in ('/sys','/proc','/root','/var/run','/etc/shadow','/dev/kvm','/dev/net/tun','/usr/local','/opt')), 'hidden paths')
+test(not any(v in os.environ for v in ('SSH_AUTH_SOCK','DBUS_SESSION_BUS_ADDRESS','DISPLAY','WAYLAND_DISPLAY','SANDBOX_CANARY')),'environment')
+test(not os.path.exists('/etc/ssl') and not os.path.exists('/etc/pki') and
+     not os.path.getsize('/etc/resolv.conf'), 'private offline configuration')
+lib=ctypes.CDLL(None,use_errno=True)
+test(lib.prctl(39,0,0,0,0)==1 and lib.prctl(21,0,0,0,0)==2,'no-new-privileges and seccomp')
+test(lib.prctl(0x4c4f434b,0,0,0,0)==-1 and ctypes.get_errno()==errno.ENOMSG,'CLI filter marker')
+test(lib.unshare(0x10000000)==-1 and ctypes.get_errno()==errno.EPERM,'nested namespaces refused')
+test(os.getppid()==1 and os.getpid()==2,'private PID namespace')
+buf = (ctypes.c_uint32*2)(0x20080522,0)
+caps = (ctypes.c_uint32*6)()
+test(lib.capget(buf,caps)==0 and not any(caps),'empty effective, permitted and inherited capabilities')
+test(resource.getrlimit(resource.RLIMIT_CORE)==(0,0),'core dump limit')
+for family in (socket.AF_UNIX, socket.AF_NETLINK, socket.AF_INET, socket.AF_INET6):
+    try: x=socket.socket(family,socket.SOCK_STREAM)
+    except OSError as e: test(e.errno==errno.EPERM,'deny '+family.name)
+    else: raise SystemExit('FAILED: sockets available')
+try:
+    socket.socketpair(type=socket.SOCK_DGRAM)
+except OSError as e:
+    test(e.errno==errno.EPERM,'deny UNIX datagram socket pairs')
+else:
+    raise SystemExit('FAILED: unexpected datagram pair')
+test(os.statvfs('/').f_flag & os.ST_RDONLY,'read-only root')
+test(os.statvfs('/dev').f_flag & os.ST_RDONLY and
+     set(os.listdir('/dev'))=={'null','zero','full','random','urandom','shm'},'minimal devices')
+import threading
+out=[]
+t=threading.Thread(target=lambda:out.append(1))
+t.start()
+t.join()
+test(out==[1],'thread creation under filtered clone')
+with open('/tmp/check','w') as handle: handle.write('ok')
+test(os.listdir('/in')==[] and os.listdir('/home')==['box'],'fresh input and home')
+import sys
+sys.stdout.flush()
+pid = os.fork()
+if pid==0:
+    os._exit(0)
+test(os.waitpid(pid,0)[1]==0,'subprocess')
+"""
 
 def launch(*args, **options):
     return subprocess.run([SANDBOX, *args], capture_output=True, timeout=10, **options)
@@ -114,7 +163,8 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(result.stdout, b'')
 
     def test_self_check(self):
-        result = launch('--check')
+        result = launch('/usr/bin/python3', '-IS', '-c', PROBE,
+                        env=dict(os.environ, SANDBOX_CANARY='must not appear inside'))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b'OK subprocess', result.stdout)
         self.assertIn(b'OK CLI filter marker', result.stdout)
@@ -228,11 +278,12 @@ with socket.socket() as server:
                                       ('--seconds', '5', '120'),
                                       ('--bundle', '/opt/a', '/opt/b')]:
             with self.subTest(option=option):
-                self.assert_refused(f'specify {option} only once'.encode(),
-                                    option, first, option + '=' + second, '--file', 'missing', 'true')
-        self.assert_refused(b'time must be', '--seconds=0', 'true')
-        self.assert_refused(b'use --check alone', '--bundle=', '--check')
-        self.assert_refused(b'use sandbox --network host', 'allow-network', '--preview')
+                result = launch(option, first, option + '=' + second, '--file', 'missing', 'true')
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f'duplicate option {option}'.encode(), result.stderr)
+        self.assertIn(b'time must be', launch('--seconds=0', 'true').stderr)
+        for args in (['--check'], ['--bundle=', '--check'], ['--file-as', SANDBOX, '/in/x', '--check']):
+            self.assertEqual(launch(*args).returncode, 2)
 
     def test_program_arguments_can_repeat_launcher_options(self):
         result = launch('--seconds', '10', '--', 'echo', '--seconds', '1', '--seconds=2')
@@ -244,7 +295,7 @@ with socket.socket() as server:
             for flag in ('-w', '--wayland'):
                 with self.subTest(flag=flag):
                     self.assert_refused(b'expected wayland-N', flag, 'true')
-                    self.assert_refused(b'use --check alone', '--check', flag)
+                    self.assertEqual(launch('--check', flag).returncode, 2)
             result = launch('echo', '-w', '--wayland')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, b'-w --wayland\n')
@@ -370,11 +421,10 @@ with socket.socket() as server:
             with self.subTest(first=first, second=second):
                 self.assert_refused(b'duplicate input name', '--file-as', 'missing', '/work/'+first,
                                     '--file-as', SANDBOX, '/work/'+second, 'true')
-        self.assert_refused(b'duplicate input name', '--file-as', SANDBOX, '/in/sandbox',
+        self.assert_refused(b'duplicate input name', '--file-as', SANDBOX, '/in/jail',
                             '--exec-file', SANDBOX)
         self.assert_refused(b'maximum 8', *(['--file', SANDBOX] * 8),
                             '--file-as', SANDBOX, '/in/ninth', 'true')
-        self.assert_refused(b'use --check alone', '--file-as', SANDBOX, '/in/x', '--check')
 
     def test_unsafe_snapshots_stop_before_exec(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -398,7 +448,7 @@ with socket.socket() as server:
 
     def test_executable_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
-            program = Path(tmp) / 'allow-network'
+            program = Path(tmp) / 'install'
             program.write_text('#!/bin/sh\nprintf "%s" "$1"\n')
             program.chmod(0o600)
             self.assert_refused(b'executable input must be executable', '--exec-file', program)
@@ -408,7 +458,7 @@ with socket.socket() as server:
                 return
             program.chmod(0o700)
             # A bare filename must select the same snapshot as an explicit path.
-            for name in (program, './allow-network', 'allow-network'):
+            for name in (program, './install', 'install'):
                 with self.subTest(name=name):
                     result = launch('--exec-file', name, 'literal $value', cwd=tmp)
                     self.assertEqual(result.returncode, 0, result.stderr)
