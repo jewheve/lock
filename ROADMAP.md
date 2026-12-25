@@ -4,6 +4,27 @@ The features below are proposals. The [sandbox guide](README.md#try-the-sandbox)
 
 Support for graphical applications in `jail` will remain **Wayland only**. X11 support is outside the scope of `lock`.
 
+## Optional systemd confinement for jail
+
+Assume the caller trusts `jail` at startup. After the application starts, assume it can take control of the launcher and any supervisor inside the job. The host must still enforce the job's limits on files, processes, network access and lifetime. The [trusted kernel and administrator](ARCHITECTURE.md#sandbox-threat-model) and the system service manager remain outside this boundary.
+
+Preserve the [current command split](ARCHITECTURE.md#one-command-with-separate-privileges). Keep `jail PROGRAM` rootless, offline by default and independent of the guard and the new service. Keep `jail check` specific to the network guard. **`jail --secure PROGRAM` is a proposed spelling only.** It would request an additional host policy, independent of the [isolation profile](#three-sandbox-isolation-profiles). If the host cannot enforce it, refuse the launch. Never retry with ordinary isolation.
+
+### Start with an offline job
+
+1. **Request one launch.** Use a separate [systemd socket](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html). Keep [`lock-guard.socket`](guard/systemd/lock-guard.socket) dedicated to Netfilter ownership. Authenticate the caller using kernel credentials and authorize a fixed, single-use request. Use a fixed, administrator-installed service definition. Prefer distribution-provided components for privileged work. Reject caller-supplied privileged commands, unit properties, host mount paths and arbitrary descriptors.
+2. **Confine the launcher first.** Have the system manager start the installed `jail` under the caller's nonzero UID and GID in a fresh, non-delegated cgroup. Apply the host policy before the launcher handles application inputs. Drop host capabilities, prevent privilege gains, expose only approved files, isolate the network and restrict access to other processes and session sockets. Set independent resource limits and a deadline.
+3. **End privileged setup.** Close the request channel after handoff. Keep the listening socket, manager interfaces and privileged descriptors out of the job. Any per-request privileged helper must exit before application code runs. The system manager must enforce the deadline and terminate all remaining processes independently of `jail`.
+4. **Tighten inside the job.** Let unprivileged `jail` prepare the Bubblewrap sandbox and run its existing confinement checks. Replace the final setup process with the program where possible. Retain supervision for output limits, timeout and child cleanup. Neither process may relax the host policy. Stop the whole job on failure or expiry.
+
+### Add features separately
+
+- **Display.** Start without display access. Test `-w` / `--wayland` with [isolated Wayland sessions](#isolated-wayland-sessions) before enabling it here. Never fall back to the host display.
+- **One TCP destination.** Keep [`jail -a`](README.md#preview-a-network-grant-without-privileges) as a request for a signed exception. Existing firewall permissions still apply. Reject grants and `--network host` in the initial offline mode. Later, test the [signed relay](ARCHITECTURE.md#proposed-relay-for-one-tcp-stream) outside the job. For a hard-coded destination, present the approved IPv4 address and port inside a private network namespace with no external route. Only the relay may open the external connection. Test a client with unchanged settings. Deny other destinations, other ports, DNS and UDP. Verify revocation even if the launcher or relay stalls.
+- **Alternative engine.** Reserve `jail --secure --engine=gvisor PROGRAM` as a proposed spelling for a future experiment. Test [rootless gVisor](https://gvisor.dev/docs/user_guide/rootless/) with [`systrap`](https://gvisor.dev/docs/architecture_guide/platforms/#systrap) and a minimal OCI root filesystem. Check namespace and seccomp compatibility before choosing how to integrate it. Reject incompatible setups without weakening Bubblewrap's defaults.
+
+**Acceptance tests** should simulate a compromised launcher after startup. Use an unprivileged test process that deliberately skips the inner restrictions. Verify from outside the job that it and its children cannot read unrelated files, contact the caller's desktop session, reopen the control channel, reach the network or outlive their deadline. Repeat with two concurrent jobs. Kill one supervisor and confirm that only its job disappears. Confirm that rejected or replayed requests and missing host controls prevent application startup. Verify that ordinary offline launches still work with the service absent.
+
 ## Isolated Wayland sessions
 
 Keep display access off by default. Today, [`-w` / `--wayland`](README.md#try-the-sandbox) shares the selected Wayland socket with the application. The planned isolated mode will create a private display for each job.
@@ -48,7 +69,7 @@ Choose the exact differences using reproducible application failures. Document w
 2. Show the additional permissions and any changes to resource limits. A crash or an error message from the application must never trigger an automatic retry.
 3. Require an explicit choice to retry with weaker isolation. Run the application in a fresh sandbox. A later launch without a selection returns to Strict.
 
-Keep [network mode](ARCHITECTURE.md#loopback-policy), GUI access, file selection, persistence and [device access](#hardware-acceleration) independent of the isolation level. In every profile, keep networking offline by default, hide the caller's home directory, refuse root and check confinement before starting the application. A new job that needs a [signed network grant](ARCHITECTURE.md#how-a-grant-works) must obtain its own approval.
+Keep [network mode](ARCHITECTURE.md#loopback-policy), Wayland access, file selection, persistence and [device access](#hardware-acceleration) independent of the isolation level. In every profile, keep networking offline by default, hide the caller's home directory, refuse root and check confinement before starting the application. A new job that needs a [signed network grant](ARCHITECTURE.md#how-a-grant-works) must obtain its own approval.
 
 **Acceptance tests** should cover a failed launch with no automatic fallback, a manual retry with no surviving children, and a return to Strict on the next ordinary launch. Test the shared protections and each documented exception in all three profiles.
 
@@ -56,14 +77,14 @@ Keep [network mode](ARCHITECTURE.md#loopback-policy), GUI access, file selection
 
 Let users write and reuse a JSON file for a common launch. A launch profile can select an isolation level and request individual options. Keep the command line usable on its own. Load a file only when the caller explicitly selects it.
 
-This example requests GUI access with networking disabled and no hardware devices selected. The launcher does not accept JSON profiles today.
+This example requests the same Wayland access as `-w` / `--wayland`, with networking disabled and no hardware devices selected. The launcher does not accept JSON profiles today.
 
 ```json
 {
   "version": 1,
   "isolation": "strict",
   "network": "offline",
-  "gui": true,
+  "wayland": true,
   "devices": []
 }
 ```
@@ -76,7 +97,7 @@ Treat the file as data. Reject unknown versions, unknown fields, duplicate keys,
 
 Support GPU rendering and compute, along with hardware-accelerated video encoding and decoding. **Game support is outside the scope of `lock`.**
 
-Keep hardware devices outside the sandbox by default, including in GUI mode. Require the caller to explicitly select each device for the job.
+Keep hardware devices outside the sandbox by default, including when Wayland access is enabled. Require the caller to explicitly select each device for the job.
 
 Show which device nodes, driver interfaces and supporting files the job would gain. Prefer a [render node](https://docs.kernel.org/gpu/drm-uapi.html#render-nodes) for the selected GPU where supported. Some [compute runtimes](https://rocm.docs.amd.com/en/latest/install/docker-containers.html) also require a shared device node. Never expose all of `/dev` or `/dev/dri` to satisfy one request.
 
