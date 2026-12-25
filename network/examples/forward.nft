@@ -1,0 +1,13 @@
+# Isolated lab example only. The owner must choose both verdicts and scope.
+# Replace this entire example with the owner's intended rules before signing.
+table inet jail {
+    chain outbound {
+        oifname "lo" accept
+    }
+
+    chain forward {
+        type filter hook forward priority 250; policy accept;
+        ip saddr 192.0.2.10 ip daddr 198.51.100.20 tcp dport 443 accept
+        ip saddr 192.0.2.10 ip daddr 198.51.100.20 tcp dport 80 drop
+    }
+}

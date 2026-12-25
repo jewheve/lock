@@ -1,5 +1,7 @@
 # Goal 2 live results, 20 December 2026
 
+> This record preserves command names from the tested revision. See the [current commands](../README.md) for this build.
+
 **Changing UID from 1200 to 0 did not widen network access in the
 controlled test.** On two kernels, the receiver saw exactly the same
 allowed ports before and after the change. All six targeted administrative
@@ -13,7 +15,7 @@ other 30 markers appeared on the receiving links.
 | Guest test | Probes | Received | Absent | Capture matches |
 | --- | ---: | ---: | ---: | ---: |
 | Controlled change of UID, boot 1 | 36 | 12 | 24 | 12 of 12, no extras |
-| Installed guard with signed jobs, boot 2 | 11 | 5 | 6 | 5 of 5, no extras |
+| Installed network service with signed jobs, boot 2 | 11 | 5 | 6 | 5 of 5, no extras |
 
 This extends the [earlier experiment](GOAL2.md). It tests the adopted
 [Goal 2](../ARCHITECTURE.md#network-threat-model) within the cases below.
@@ -23,8 +25,8 @@ claim follows from these results.
 ## Run and installed dependencies
 
 - Automated review by Codex on [`97d17953ccbf`](https://github.com/jewheve/lock/commit/97d17953ccbf1244cba9ccfd1a65bff01b6d90fca3dec8d70ad1fca4db748b8e).
-  Only test files and the guard checksum manifest changed.
-- [Guard Test 2](https://github.com/jewheve/lock/actions/runs/50643882830)
+  Only test files and the network checksum manifest changed.
+- [Network Test 2](https://github.com/jewheve/lock/actions/runs/50643882830)
   passed both jobs. The [guest log](https://github.com/jewheve/lock/actions/runs/50643882830/job/156270001218)
   contains the build, package query, two capture checks and four boots.
 - The GitHub Actions builder installed `mmdebstrap` 1.5.7-3,
@@ -45,7 +47,7 @@ claim follows from these results.
 
 ## Two independent observations in Debian
 
-The [capture helper](../guard/tests/packet_evidence.py) started tcpdump
+The [capture helper](../network/tests/packet_evidence.py) started tcpdump
 on the receiving interface before the first request. It filtered for the
 test source, destination addresses and UDP ports. It compared the exact
 counts by destination, port and marker against an independently specified
@@ -56,7 +58,7 @@ in memory and retained the summaries in the job log.
 
 ### Same process before and after changing UID
 
-The [namespace test](../guard/tests/traffic_lab.py) starts a child before
+The [namespace test](../network/tests/traffic_lab.py) starts a child before
 the owner opens the Netfilter socket. In each round the child has a saved
 UID of 0 and changes its real and effective UID from 1200 to 0. Groups
 and service cgroup stay fixed. For each identity and socket case it probes
@@ -76,11 +78,11 @@ The peer capture matched exactly 12 markers. Six are positive controls
 before activation. All six deliveries after activation matched an active
 grant. The lab owner inserted the timed entries directly.
 
-### Installed guard and signed UDP jobs
+### Installed network service and signed UDP jobs
 
-The [guest driver](../guard/tests/boot_guest.py) ran the installed
+The [guest driver](../network/tests/boot_guest.py) ran the installed
 `allow-network` with three separate 12-second approvals and disposable
-test keys. The [job](../guard/tests/udp_job.py) checked the source of
+test keys. The [job](../network/tests/udp_job.py) checked the source of
 every echo as well as its payload. The server listened on all three
 endpoints throughout. Each letter below is a unique one-byte request.
 
@@ -112,13 +114,13 @@ controlled namespace fixture changed UID.
 | Boot | Observation |
 | --- | --- |
 | 1 | The private network test finished. The guest still had only loopback. Staging signed revision 1 left the guest firewall inactive. |
-| 2 | The installed guard preserved ownership across worker exit, daemon reload and PID 1 re-exec. A direct root edit failed. An interrupted request stopped. Concurrent signed TCP jobs kept separate permissions. Forwarded TCP 443 passed and 80 failed. After a planned owner shutdown, status and a new request failed without reopening the socket. |
+| 2 | The installed network service preserved ownership across worker exit, daemon reload and PID 1 re-exec. A direct root edit failed. An interrupted request stopped. Concurrent signed TCP jobs kept separate permissions. Forwarded TCP 443 passed and 80 failed. After a planned owner shutdown, status and a new request failed without reopening the socket. |
 | 3 | With the staged policy deliberately absent, networkd stayed down even on an explicit start. The test restored the signed package. |
 | 4 | The signed disable took effect. A new request failed and the ruleset stayed unchanged. |
 
-The UID matrix used [the default policy](../guard/guard.nft).
+The UID matrix used [the default policy](../network/policy.nft).
 The installed guest and the Ubuntu ownership test used the
-[forwarding example](../guard/examples/forward.nft). Both reported compiled
+[forwarding example](../network/examples/forward.nft). Both reported compiled
 digest `39b72369c9b6c6e82f2b0376f7720bc58b954c86fa5f3cadeaed85990a8d2a9f`.
 The installed signed policy digest was
 `924c168545a64630d9b320dde1d9a27c5f930cf54e9072a729acfeaf380f3649`.
@@ -156,8 +158,8 @@ The [regression run](https://github.com/jewheve/lock/actions/runs/50643882859)
 had **111 passes and one skip** across the two jobs. The [sandbox job](https://github.com/jewheve/lock/actions/runs/50643882859/job/156270000792)
 could not verify the shadow stack because the host Python had no active
 baseline. The [offline job](https://github.com/jewheve/lock/actions/runs/50643882859/job/156270001231)
-passed all 90 checks, including five [capture validator tests](../guard/tests/test_packet_evidence.py).
-The 74 guard checks also ran in the isolated job. They count only once here.
+passed all 90 checks, including five [capture validator tests](../network/tests/test_packet_evidence.py).
+The 74 network checks also ran in the isolated job. They count only once here.
 
 The local workspace passed the same 90 offline checks and a staged install.
 Its ordinary account could not acquire the package manager lock. A download
@@ -166,8 +168,8 @@ Neither live mode could run locally (exit 77). This workspace had no
 administrative capability set or systemd manager. All live results above
 come from the GitHub Actions machines.
 
-To repeat, use the [Guard Test 2 workflow](../.github/workflows/guard-test-2.yml)
-at the tested revision on disposable x86-64 runners. The [lab guide](../guard/README.md#1-test-before-installation)
+To repeat, use the [Network Test 2 workflow](../.github/workflows/network-test-2.yml)
+at the tested revision on disposable x86-64 runners. The [lab guide](../network/README.md#1-test-before-installation)
 covers the ownership and traffic commands. To repeat the captured runs
 alone, start in the repository root on an expendable Ubuntu builder with
 sudo, as an ordinary user.
@@ -178,8 +180,8 @@ sudo apt-get install -y --no-install-recommends mmdebstrap debian-archive-keyrin
 /usr/bin/python3 -IBS tests/test_2.py --boot
 ```
 
-The [builder](../guard/tests/boot_lab.sh) checks the manifest, builds Debian
-from the current trixie archive, installs the guard into the guest root and
+The [builder](../network/tests/boot_lab.sh) checks the manifest, builds Debian
+from the current trixie archive, installs the network service into the guest root and
 starts QEMU without an external NIC. Versions can change on later runs.
 Require both capture summaries and the final four-boot success line. Treat
 missing tools, missing evidence and exit 77 as incomplete.

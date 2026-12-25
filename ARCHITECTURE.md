@@ -1,14 +1,14 @@
-# How lock controls a job
+# How jail controls a job
 
-The project targets IPv4 only. The [IPv6 policy](NETWORK-GUARD.md#ipv6-policy) denies inbound and outbound IPv6 by default. All network permissions below apply only to IPv4.
+The project targets IPv4 only. The [IPv6 policy](NETWORK.md#ipv6-policy) denies inbound and outbound IPv6 by default. All network permissions below apply only to IPv4.
 
 ## One command with separate privileges
 
-**The private `lock-guard` helper enforces network policy.** It owns the [host policy](NETWORK-GUARD.md) and the grant lifecycle. The client submits requests through the guard's fixed `run` command. The guard and sandbox work independently.
+**The sandbox and network protection work independently.** `jail -a` sends requests to a private helper that manages the [host policy](NETWORK.md) and the grant lifecycle.
 
 - [`jail`](jail) confines one program and its children. Each job starts offline. The user can request private loopback or shared host IPv4 without changing firewall rules.
-- The network guard enforces the [host defaults](NETWORK-GUARD.md#planned-host-policy) for Internet, LAN and host loopback, including for jobs outside the sandbox. The guard owns firewall changes and validates exceptions. It can enforce its policy without a grant client.
-- [`jail -a`](jail) requests a signed, time-limited exception for one job. The client must refuse to launch that job if the guard is inactive or cannot verify its policy. The client can preview a request offline. Signing happens separately on the trusted signer.
+- The kernel enforces the [host defaults](NETWORK.md#planned-host-policy) for Internet, LAN and host loopback, including for jobs outside the sandbox. The network service owns firewall changes and validates exceptions. It can enforce its policy without a grant client.
+- [`jail -a`](jail) requests a signed, time-limited exception for one job. The client must refuse to launch that job if the network service is inactive or cannot verify its policy. The client can preview a request offline. Signing happens separately on the trusted signer.
 
 **When combined, both policies must permit a connection.** A grant adds no connectivity to an offline sandbox. Separate LAN and Internet controls remain planned. If the sandbox detects that a required grant is missing, it should direct the user to `jail -a`. Detection is only a hint. It must never authorize traffic, widen a request or silently request a grant.
 
@@ -32,7 +32,7 @@ For example, a document reader gets a [read-only copy](README.md#share-selected-
 
 The launcher rejects root. Before starting the program, it checks that the user and group IDs match the caller's nonzero IDs, that the process has dropped its capabilities and that [`no_new_privs`](https://docs.kernel.org/userspace-api/no_new_privs.html) and the selected seccomp filter are active. If a check fails, the program never starts.
 
-**Root workloads are outside this model.** The sandbox relies on a trusted kernel and host administrator. It offers no containment guarantee after an attacker gains host root. The guard rejects root jobs.
+**Root workloads are outside this model.** The sandbox relies on a trusted kernel and host administrator. It offers no containment guarantee after an attacker gains host root. The network service rejects root jobs.
 
 ### Sandbox design principles
 
@@ -50,7 +50,7 @@ Minimize what each job can learn about the host as well as what it can change. E
 
 Assume an attacker can run code as host root (UID 0 in the initial user namespace). The owner controls a separate signing key.
 
-**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** Review the guard against this goal. The [guard's policy](NETWORK-GUARD.md#threat-model) applies equally to root. Under the default policy, Internet and LAN access require a temporary grant through `jail -a`. An unauthorized attempt to edit the rules, flush the firewall or turn off the guard must fail. A determined root attacker may still find an indirect way around the policy.
+**Goal 2 — Block unapproved traffic and direct firewall changes (adopted).** Review the network service against this goal. The [firewall's policy](NETWORK.md#threat-model) applies equally to root. Under the default policy, Internet and LAN access require a temporary grant through `jail -a`. An unauthorized attempt to edit the rules, flush the firewall or turn off the network service must fail. A determined root attacker may still find an indirect way around the policy.
 
 **Goal 1 — Prevent deliberate bypass by host root (adoption undecided).** This broader goal would require blocking traffic outside the policy and approved exceptions even when an attacker knows the design and acts through another process. A local design assumes a trusted kernel and must protect its enforcement and boot paths. I will [study its feasibility](#research-leads-for-goal-1) before deciding whether to adopt it.
 
@@ -69,18 +69,18 @@ If the kernel or the entire guest is untrusted, enforce restrictions independent
 
 ## Current boundaries
 
-The [fixed engine](guard/engine.nft) and signed owner policy govern the host network namespace. The owner chooses forwarding rules. The guard verifies its table, socket and active policy before admitting a job. [Test 2](guard/VALIDATION.md) documents the limits of protection against privileged processes.
+The [fixed engine](network/engine.nft) and signed owner policy govern the host network namespace. The owner chooses forwarding rules. The network service verifies its table, socket and active policy before admitting a job. [Test 2](network/VALIDATION.md) documents the limits of protection against privileged processes.
 
 ### How a grant works
 
-1. `jail -a` parses the [request](README.md#preview-a-network-grant-without-privileges). A preview ends locally. A live request replaces the client process with the private `lock-guard run` helper, using local administrative authentication when needed.
-2. The guard verifies its status and starts a waiting service for the non-root account. The trusted signer reviews the job's arguments, working directory, resolved executable path, digest, identity, cgroup, endpoint, lifetime, host, boot and policy. For a sandboxed job, the digest covers the sandbox launcher.
-3. The guard worker verifies the signed approval, consumes it once and inserts a timed element into the TCP or UDP set. The guard opens the launch gate only after readback and another cgroup check. The runner rechecks identity and hashes the same descriptor it executes. It checks a conservative boot-clock deadline again after hashing. Script interpreters require a readable descriptor across exec.
-4. The guard requests early removal on exit. Kernel expiry limits the exception if cleanup fails. No request installs the baseline, changes forwarding or starts an inactive guard.
+1. `jail -a` parses the [request](README.md#preview-a-network-grant-without-privileges). A preview ends locally. A live request replaces the client process with the private network helper, using local administrative authentication when needed.
+2. The network service verifies its status and starts a waiting service for the non-root account. The trusted signer reviews the job's arguments, working directory, resolved executable path, digest, identity, cgroup, endpoint, lifetime, host, boot and policy. For a sandboxed job, the digest covers the sandbox launcher.
+3. The network worker verifies the signed approval, consumes it once and inserts a timed element into the TCP or UDP set. The network service opens the launch gate only after readback and another cgroup check. The runner rechecks identity and hashes the same descriptor it executes. It checks a conservative boot-clock deadline again after hashing. Script interpreters require a readable descriptor across exec.
+4. The network service requests early removal on exit. Kernel expiry limits the exception if cleanup fails. No request installs the baseline, changes forwarding or activates an inactive policy.
 
 ## What remains for Goal 2
 
-Protect the service manager, verifier, signing keys and owner socket independently. Recovery and boot integrity still require [deployment evidence](guard/ACCEPTANCE.md).
+Protect the service manager, verifier, signing keys and owner socket independently. Recovery and boot integrity still require [deployment evidence](network/ACCEPTANCE.md).
 
 ## Proposed relay for one TCP stream
 
@@ -141,16 +141,16 @@ Use a [disposable VM with console recovery](README.md#network-lab-procedure). Co
 
 | Stage | Pass condition |
 | --- | --- |
-| Current guard, no grant | Ordinary and root jobs cannot reach the test listener over the guarded IP path. |
-| Current guard, LAN-only grant | Only the approved job reaches TCP port 8080 on the test host. Another job under the same UID, a second port, UDP and a public IPv4 endpoint remain blocked. |
-| Current guard, expiry | Outgoing packets stop matching after expiry, including those on an established connection. Test with the guard still installed. |
-| Independent operation | The guard enforces its baseline without the client or sandbox. The sandbox runs without either network component. When the guard is inactive or cannot be verified, the client reports the failure without launching the job or changing the host policy. |
-| Policy composition, planned | Under the default host policy, a LAN-only sandbox and an Internet-only grant permit no off-host connection. Ending the grant leaves the guard active. |
+| Current network policy, no grant | Ordinary and root jobs cannot reach the test listener over the protected IP path. |
+| Current network policy, LAN-only grant | Only the approved job reaches TCP port 8080 on the test host. Another job under the same UID, a second port, UDP and a public IPv4 endpoint remain blocked. |
+| Current network policy, expiry | Outgoing packets stop matching after expiry, including those on an established connection. Test with the network service still installed. |
+| Independent operation | The network service enforces its baseline without the client or sandbox. The sandbox runs without either network component. When the network service is inactive or cannot be verified, the client reports the failure without launching the job or changing the host policy. |
+| Policy composition, planned | Under the default host policy, a LAN-only sandbox and an Internet-only grant permit no off-host connection. Ending the grant leaves the network policy active. |
 | Independent host settings, planned | Check all eight combinations of Internet, LAN and host loopback permissions without grants. Changing one choice leaves both others unchanged for ordinary and root jobs. |
-| Host loopback, planned | With the default guard policy and no grants, ordinary and root jobs outside the sandbox can reach host loopback listeners. Internet and LAN traffic stays blocked. |
+| Host loopback, planned | With the default network policy and no grants, ordinary and root jobs outside the sandbox can reach host loopback listeners. Internet and LAN traffic stays blocked. |
 | Offline CLI sandbox | The job and its children cannot create IPv4 or IPv6 TCP or UDP sockets, even with private `lo` up. No open IP socket reaches them through inheritance or descriptor passing. Local Unix socket pairs still work. |
 | Private loopback only | Two processes in one job can communicate over private loopback. They cannot reach another job's listener, the host, the LAN or the Internet. |
-| Host loopback exception, planned | Host listeners on `127.0.0.1` and `::1` stay inaccessible even with Internet or LAN access. An explicit exception permits `127.0.0.1` for that job alone. `::1` remains blocked. Repeat with the guard on and off. |
-| Goal 2, full acceptance test pending | An unauthorized root attempt to edit or disable the guard fails. The rules remain intact, the listener sees no traffic, and a subsequent approved grant still works. Authorized recovery succeeds. |
+| Host loopback exception, planned | Host listeners on `127.0.0.1` and `::1` stay inaccessible even with Internet or LAN access. An explicit exception permits `127.0.0.1` for that job alone. `::1` remains blocked. Repeat with the network service on and off. |
+| Goal 2, full acceptance test pending | An unauthorized root attempt to edit or disable the network service fails. The rules remain intact, the listener sees no traffic, and a subsequent approved grant still works. Authorized recovery succeeds. |
 | Relay proposal | Replays and cross-job reuse fail. An open stream stops on withdrawal, expiry, relay failure or link change. No traffic resumes under an old grant. |
 | Boot proposal | Staging, service restarts and resume leave policy unchanged. Invalid, missing or rolled-back policy keeps networking disabled. A valid boot starts without grants. |

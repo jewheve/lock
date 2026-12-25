@@ -32,8 +32,8 @@ ENV = dict(PATH='/usr/bin:/usr/sbin', LANG='C.UTF-8', HOME='/home/box',
            USER='box', LOGNAME='box', SHELL='/bin/sh', TERM='dumb',
            XDG_RUNTIME_DIR='/run/user', TMPDIR='/tmp')
 JAIL = '/usr/local/bin/jail'
-LIB = Path('/usr/local/lib/lock-guard')
-GUARD = str(LIB / 'lock-guard')
+LIB = Path('/usr/local/lib/jail')
+HELPER = str(LIB / 'helper')
 EXAMPLES = """By default, jail isolates the program with networking off.
   jail --file ./notes.txt wc -l /in/notes.txt
   jail -w chromium --ozone-platform=wayland
@@ -99,7 +99,7 @@ if offline:
 if not gui:
     denied(socket.AF_UNIX, socket.SOCK_STREAM)
 """
-# GUI boot guard. Run inside the completed mount/PID sandbox before the app.
+# GUI startup check. Run inside the completed mount/PID sandbox before the app.
 # Scope AF_UNIX abstract sockets and signals, including descendants.
 GUI_BOOT = r"""
 import ctypes as C, os, sys
@@ -635,7 +635,7 @@ def launch_options(argv, *, preflight=False):
         o.cmd.pop(0)
     if not o.cmd:
         if preflight:
-            parser.error('provide a sandbox program after the launcher options')
+            parser.error('provide a program after the jail options')
         parser.print_help()
         parser.exit(2)
     if not o.cmd[0]:
@@ -662,7 +662,7 @@ def request(argv):
             parser.error('expected IPv4:PORT after -a')
         argv = ['--ip', ip, '--port', port, *argv[1:]]
     parser.add_argument('--preview', action='store_true', default=False,
-                        help='print the request without contacting the guard')
+                        help='print the request without contacting the network service')
     parser.add_argument('--user', action=Once, help='job account (defaults to the ordinary caller)')
     parser.add_argument('--cwd', action=Once, help='absolute job directory (default: current directory)')
     parser.add_argument('--ip', '-l', '--local', required=True, action=Once, type=ipaddress.IPv4Address)
@@ -708,10 +708,10 @@ def request(argv):
         parser.error('at most 128 arguments including the executable')
     fields = dict(ip=str(ip), port=a.port, proto=getattr(a, 'proto', 'tcp'),
                   seconds=seconds, cwd=cwd, argv=command)
-    # Count the smallest possible v2 frame without consulting the host or guard.
+    # Count the smallest possible v2 frame without consulting the host or network helper.
     # The real IDs, timestamp and resolved path can only increase its size.
-    minimal = dict(fields, domain='lock-job-v2', host='0'*32, boot='0'*32, policy='0'*64,
-                   tag='lg'+'0'*32, cgroup=1, uid=1, gid=1, path='/', executable='0'*64, issued=1)
+    minimal = dict(fields, domain='jail-job-v2', host='0'*32, boot='0'*32, policy='0'*64,
+                   tag='jn'+'0'*32, cgroup=1, uid=1, gid=1, path='/', executable='0'*64, issued=1)
     size = len(json.dumps(minimal, ensure_ascii=True, separators=(',', ':')))
     if size > 3000:
         parser.error(f'arguments exceed terminal frame (at least {size} bytes, limit 3000)')
@@ -723,11 +723,11 @@ def grant(argv):
     if preview:
         print(json.dumps(job, indent=2, sort_keys=True))
         return 0
-    if not os.access(GUARD, os.X_OK):
-        raise SystemExit('jail -a: network guard unavailable')
-    # The only live operation is a request. The guard verifies the active policy,
+    if not os.access(HELPER, os.X_OK):
+        raise SystemExit('jail -a: network helper unavailable')
+    # The only live operation is a request. The network service verifies the active policy,
     # checks signed approval, starts the job and handles expiry and release.
-    args = [GUARD, 'run', '--user', job['user'], '--ip', job['ip'], '--port', str(job['port']),
+    args = [HELPER, 'run', '--user', job['user'], '--ip', job['ip'], '--port', str(job['port']),
             '--proto', job['proto'], '--seconds', str(job['seconds']), '--cwd', job['cwd'],
             '--', *job['argv']]
     if os.getuid():
@@ -745,9 +745,9 @@ def manage(action, argv):
     if action == 'check':
         parser.description = 'Verify the active network policy and socket owner.'
         parser.parse_args(argv)
-        if not os.access(GUARD, os.X_OK):
-            sys.exit('jail check: network guard is not installed')
-        return os.execv(GUARD, [GUARD, 'status'])
+        if not os.access(HELPER, os.X_OK):
+            sys.exit('jail check: network protection is not installed')
+        return os.execv(HELPER, [HELPER, 'status'])
 
     source = Path(__file__).resolve()
     installed = source == Path(JAIL)
@@ -756,11 +756,11 @@ def manage(action, argv):
         parser.add_argument('operation', choices=('sign', 'approve', 'enroll', 'identity', 'check', 'stage'))
         parser.add_argument('args', nargs=argparse.REMAINDER)
         opts = parser.parse_args(argv)
-        helper = GUARD
+        helper = HELPER
         if not installed and opts.operation in ('sign', 'approve'):
-            helper = str(source.parent / 'guard' / 'lock-guard')
+            helper = str(source.parent / 'network' / 'helper')
         if not os.access(helper, os.X_OK):
-            sys.exit('jail policy: network guard unavailable')
+            sys.exit('jail policy: network helper unavailable')
         return os.execv(helper, [helper, opts.operation, *opts.args])
 
     parser.description = ('Install the network components without activation.' if action == 'install'
@@ -768,7 +768,7 @@ def manage(action, argv):
     parser.add_argument('--destdir', type=Path, action=Once, default=argparse.SUPPRESS,
                         help='absolute path to a private staging root')
     opts = parser.parse_args(argv)
-    deploy = (LIB if installed else source.parent / 'guard') / 'deploy.py'
+    deploy = (LIB if installed else source.parent / 'network') / 'deploy.py'
     if not deploy.is_file():
         sys.exit('jail: run ./jail install from a trusted checkout to install network protection')
     return os.execv('/usr/bin/python3', ['/usr/bin/python3', '-IBS', str(deploy), action,

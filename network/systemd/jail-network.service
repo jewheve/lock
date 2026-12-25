@@ -1,0 +1,30 @@
+[Unit]
+Description=Process one jail network request
+DefaultDependencies=no
+Requires=jail-network.socket
+After=local-fs.target jail-network.socket
+Before=shutdown.target
+Conflicts=shutdown.target
+# Each short job starts this oneshot for status, admission and release.
+# Allow a burst of concurrent clients while keeping a finite start limit.
+StartLimitIntervalSec=10s
+StartLimitBurst=32
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/jail/helper _worker
+RemainAfterExit=no
+TimeoutStartSec=80s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
+ProtectSystem=strict
+ReadWritePaths=/run/jail
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0

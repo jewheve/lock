@@ -21,8 +21,8 @@ import time
 import unittest
 
 
-SANDBOX = Path(__file__).resolve().parents[1] / 'jail'
-BOX = runpy.run_path(str(SANDBOX))
+JAIL = Path(__file__).resolve().parents[1] / 'jail'
+BOX = runpy.run_path(str(JAIL))
 TIMEOUT = 5
 
 CHECK_SOCKETS = r"""
@@ -98,7 +98,7 @@ import socket, sys
 with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2) as s:
     s.sendall(b'PING')
 """
-        result = subprocess.run([SANDBOX, '--network', 'host', 'python3', '-IS', '-c', code, str(self.endpoint[1])],
+        result = subprocess.run([JAIL, '--network', 'host', 'python3', '-IS', '-c', code, str(self.endpoint[1])],
                                 capture_output=True, timeout=TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         with self.listener.accept()[0] as peer:

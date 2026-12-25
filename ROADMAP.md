@@ -1,18 +1,18 @@
 # Roadmap
 
-The features below are proposals. The [sandbox guide](README.md#try-the-sandbox) and [guard guide](guard/README.md) describe what works today.
+The features below are proposals. The [sandbox guide](README.md#try-the-sandbox) and [network setup guide](network/README.md) describe what works today.
 
-Support for graphical applications in `jail` will remain **Wayland only**. X11 support is outside the scope of `lock`.
+Support for graphical applications in `jail` will remain **Wayland only**. X11 support is outside the scope of `jail`.
 
 ## Optional systemd confinement for jail
 
 Assume the caller trusts `jail` at startup. After the application starts, assume it can take control of the launcher and any supervisor inside the job. The host must still enforce the job's limits on files, processes, network access and lifetime. The [trusted kernel and administrator](ARCHITECTURE.md#sandbox-threat-model) and the system service manager remain outside this boundary.
 
-Preserve the [current command split](ARCHITECTURE.md#one-command-with-separate-privileges). Keep `jail PROGRAM` rootless, offline by default and independent of the guard and the new service. Keep `jail check` specific to the network guard. **`jail --secure PROGRAM` is a proposed spelling only.** It would request an additional host policy, independent of the [isolation profile](#three-sandbox-isolation-profiles). If the host cannot enforce it, refuse the launch. Never retry with ordinary isolation.
+Preserve the [current command split](ARCHITECTURE.md#one-command-with-separate-privileges). Keep `jail PROGRAM` rootless, offline by default and independent of both system services. Keep `jail check` specific to network protection. **`jail --secure PROGRAM` is a proposed spelling only.** It would request an additional host policy, independent of the [isolation profile](#three-sandbox-isolation-profiles). If the host cannot enforce it, refuse the launch. Never retry with ordinary isolation.
 
 ### Start with an offline job
 
-1. **Request one launch.** Use a separate [systemd socket](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html). Keep [`lock-guard.socket`](guard/systemd/lock-guard.socket) dedicated to Netfilter ownership. Authenticate the caller using kernel credentials and authorize a fixed, single-use request. Use a fixed, administrator-installed service definition. Prefer distribution-provided components for privileged work. Reject caller-supplied privileged commands, unit properties, host mount paths and arbitrary descriptors.
+1. **Request one launch.** Use a separate [systemd socket](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html). Keep [`jail-network.socket`](network/systemd/jail-network.socket) dedicated to Netfilter ownership. Authenticate the caller using kernel credentials and authorize a fixed, single-use request. Use a fixed, administrator-installed service definition. Prefer distribution-provided components for privileged work. Reject caller-supplied privileged commands, unit properties, host mount paths and arbitrary descriptors.
 2. **Confine the launcher first.** Have the system manager start the installed `jail` under the caller's nonzero UID and GID in a fresh, non-delegated cgroup. Apply the host policy before the launcher handles application inputs. Drop host capabilities, prevent privilege gains, expose only approved files, isolate the network and restrict access to other processes and session sockets. Set independent resource limits and a deadline.
 3. **End privileged setup.** Close the request channel after handoff. Keep the listening socket, manager interfaces and privileged descriptors out of the job. Any per-request privileged helper must exit before application code runs. The system manager must enforce the deadline and terminate all remaining processes independently of `jail`.
 4. **Tighten inside the job.** Let unprivileged `jail` prepare the Bubblewrap sandbox and run its existing confinement checks. Replace the final setup process with the program where possible. Retain supervision for output limits, timeout and child cleanup. Neither process may relax the host policy. Stop the whole job on failure or expiry.
@@ -95,7 +95,7 @@ Treat the file as data. Reject unknown versions, unknown fields, duplicate keys,
 
 ## Hardware acceleration
 
-Support GPU rendering and compute, along with hardware-accelerated video encoding and decoding. **Game support is outside the scope of `lock`.**
+Support GPU rendering and compute, along with hardware-accelerated video encoding and decoding. **Game support is outside the scope of `jail`.**
 
 Keep hardware devices outside the sandbox by default, including when Wayland access is enabled. Require the caller to explicitly select each device for the job.
 
@@ -105,18 +105,18 @@ Rendering, video and compute can share a driver interface. Describe the operatio
 
 **Acceptance tests** should verify default denial, explicit access to one selected GPU, denial for unrelated devices and a clean return to the default on the next launch. Cover GPU access without a GUI, hardware video encoding and decoding, a missing device and a driver that cannot enforce the requested scope. Include descriptors passed by the Wayland peer in the GUI review.
 
-## Guard installation and diagnostics
+## Network installation and diagnostics
 
-Make the guard easy to install through a Linux package manager. The package name is undecided. The longer-term goal is inclusion in distribution repositories.
+Make the network service easy to install through a Linux package manager. The package name is undecided. The longer-term goal is inclusion in distribution repositories.
 
 ### Installation experience
 
 | Stage | What the user should see |
 | --- | --- |
-| Installation | A summary of dependency checks and any issues, with instructions for reviewing the results later. Support unattended installs and leave the live firewall, network manager and guard activation unchanged. |
-| Host diagnostics | A repeatable check of the [guard requirements](guard/README.md#requirements), file permissions, possible firewall conflicts and network startup ordering. Explain the impact of blocking IPv6. |
-| Guided setup | Steps to enroll the host, verify and stage a signed policy, and prepare for recovery. Ask the administrator before enabling the guard for the next boot. |
-| After reboot | Separate results for package installation and active guard protection. Point to the relevant recovery steps if activation failed. |
+| Installation | A summary of dependency checks and any issues, with instructions for reviewing the results later. Support unattended installs and leave the live firewall, network manager and policy activation unchanged. |
+| Host diagnostics | A repeatable check of the [network requirements](network/README.md#requirements), file permissions, possible firewall conflicts and network startup ordering. Explain the impact of blocking IPv6. |
+| Guided setup | Steps to enroll the host, verify and stage a signed policy, and prepare for recovery. Ask the administrator before enabling network protection for the next boot. |
+| After reboot | Separate results for package installation and active network protection. Point to the relevant recovery steps if activation failed. |
 
 Test kernel features such as nftables ownership and persistence in an isolated environment. Report each check as passed, warning, failed or unverified. Explain the impact, suggest a corrective action and show how to repeat the check. Block activation if a required check fails or remains unverified.
 
@@ -125,5 +125,5 @@ For example, an unattended install might finish without a running systemd manage
 ### Preparing for distribution repositories
 
 - Make installation paths configurable across executables, clients and service units. Test native packages in disposable VMs.
-- Test unattended installation, interrupted setup, upgrades and removal. Preserve enrollment and revision history. An upgrade must keep the owner socket active and flag any [engine change requiring a new signed policy](guard/README.md#upgrading-the-fixed-engine) before switching versions.
-- Confirm that fixing a reported problem and rerunning diagnostics updates the result without changing live rules. Track deployment evidence against the [release gates](guard/ACCEPTANCE.md).
+- Test unattended installation, interrupted setup, upgrades and removal. Preserve enrollment and revision history. An upgrade must keep the owner socket active and flag any [engine change requiring a new signed policy](network/README.md#upgrading-the-fixed-engine) before switching versions.
+- Confirm that fixing a reported problem and rerunning diagnostics updates the result without changing live rules. Track deployment evidence against the [release gates](network/ACCEPTANCE.md).

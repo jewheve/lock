@@ -1,7 +1,7 @@
-"""Test 2: verify the standalone guard's direct-administration controls.
+"""Test 2: verify the host firewall's direct-administration controls.
 
 The default unittest suite is offline. Each live lab needs an explicit switch
-and a disposable machine. See guard/README.md for the lab requirements.
+and a disposable machine. See network/README.md for the lab requirements.
 """
 import os
 from pathlib import Path
@@ -9,8 +9,8 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
-GUARD = Path(__file__).resolve().parents[1] / 'guard'
-LABS = GUARD / 'tests'
+NETWORK = Path(__file__).resolve().parents[1] / 'network'
+LABS = NETWORK / 'tests'
 sys.path.insert(0, str(LABS))
 import netns_lab as lab
 
@@ -29,7 +29,7 @@ class OwnershipLab(unittest.TestCase):
     def test_no_command_if_namespace_changed(self):
         with patch.object(lab, 'ns', return_value=1), patch.object(lab.p, 'nft') as nft:
             with self.assertRaisesRegex(ValueError, 'isolation'):
-                lab.check_direct_changes(2, 'lock_guard', Mock())
+                lab.check_direct_changes(2, 'jail', Mock())
             nft.assert_not_called()
 
     def test_reject_false_positive_results(self):
@@ -40,7 +40,7 @@ class OwnershipLab(unittest.TestCase):
             with self.subTest(error=error), patch.object(lab, 'ns', side_effect=[2, 1]), \
                     patch.object(lab.p, 'nft', side_effect=replies):
                 with self.assertRaisesRegex(ValueError, error):
-                    lab.check_direct_changes(2, 'lock_guard', Mock())
+                    lab.check_direct_changes(2, 'jail', Mock())
 
 
 if __name__ == '__main__':
@@ -51,6 +51,6 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--traffic']:
         os.execv('/usr/bin/python3', ['python3', '-IBS', str(LABS / 'traffic_lab.py')])
     if sys.argv[1:] == ['--boot']:
-        os.chdir(GUARD)
+        os.chdir(NETWORK)
         os.execv('/bin/bash', ['bash', 'tests/boot_lab.sh'])
     unittest.main()

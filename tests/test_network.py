@@ -13,7 +13,7 @@ from unittest.mock import ANY, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = ROOT / 'jail'
-GUARD = '/usr/local/lib/lock-guard/lock-guard'
+HELPER = '/usr/local/lib/jail/helper'
 BOX = '/usr/local/bin/jail'
 ENDPOINT = ['--ip', '192.0.2.20', '--port', '8080']
 COMMAND = ['/usr/bin/echo', 'two words', '--status', '$HOME']
@@ -39,7 +39,7 @@ class Requests(unittest.TestCase):
         self.exec.assert_not_called()
 
     def expected(self, command=COMMAND, proto='tcp', seconds='600'):
-        return [GUARD, 'run', '--user', 'alice', *ENDPOINT,
+        return [HELPER, 'run', '--user', 'alice', *ENDPOINT,
                 '--proto', proto, '--seconds', seconds, '--cwd', os.getcwd(), '--', *command]
 
     def test_endpoint_and_alias_request_only_the_program(self):
@@ -65,7 +65,7 @@ class Requests(unittest.TestCase):
 
     def test_check_only_queries_network_and_has_no_arguments(self):
         self.dispatch(['check'])
-        self.exec.assert_called_once_with(GUARD, [GUARD, 'status'])
+        self.exec.assert_called_once_with(HELPER, [HELPER, 'status'])
         self.exec.reset_mock()
         for args in (['check', 'file'], ['check', '--network', 'host'], ['--check'],
                      ['install', 'curl'], ['uninstall', '-a'], ['policy', '_start'], ['policy', 'run']):
@@ -89,29 +89,29 @@ class Requests(unittest.TestCase):
 
     def test_policy_dispatch_uses_only_approved_operations(self):
         self.dispatch(['policy', 'check', 'signed.json'])
-        self.exec.assert_called_once_with(GUARD, [GUARD, 'check', 'signed.json'])
+        self.exec.assert_called_once_with(HELPER, [HELPER, 'check', 'signed.json'])
         self.exec.reset_mock()
         self.dispatch(['policy', 'sign', '--help'])
-        signer = str(ROOT / 'guard' / 'lock-guard')
+        signer = str(ROOT / 'network' / 'helper')
         self.exec.assert_called_once_with(signer, [signer, 'sign', '--help'])
 
     def test_root_submits_only_run_and_preserves_argv(self):
         self.uid.return_value = self.euid.return_value = 0
         self.main(['--user', 'alice', *LIVE])
-        self.exec.assert_called_once_with(GUARD, self.expected())
+        self.exec.assert_called_once_with(HELPER, self.expected())
 
-    def test_doas_invokes_guard_for_calling_user(self):
+    def test_doas_invokes_helper_for_calling_user(self):
         self.main(LIVE)
         self.exec.assert_called_once_with('/usr/bin/doas', ['/usr/bin/doas', *self.expected()])
 
     def test_sudo_preserves_exact_scope(self):
-        self.access.side_effect = lambda path, mode: path in (GUARD, '/usr/bin/sudo')
+        self.access.side_effect = lambda path, mode: path in (HELPER, '/usr/bin/sudo')
         self.main(['-l', '192.0.2.20', '--only', '--port', '8080', '--ttl', '10',
                    '--protocol', 'udp', *COMMAND])
         self.exec.assert_called_once_with('/usr/bin/sudo', ['/usr/bin/sudo', '-k', '--',
                                           *self.expected(proto='udp', seconds='10')])
 
-    def test_both_sandbox_forms_submit_the_same_command(self):
+    def test_both_jail_forms_submit_the_same_command(self):
         for args in (['192.0.2.20:8080', '--', 'jail', '--network', 'host', *COMMAND],
                      [*ENDPOINT, '--', BOX, '--network', 'host', *COMMAND]):
             self.exec.reset_mock()
@@ -119,10 +119,10 @@ class Requests(unittest.TestCase):
             self.exec.assert_called_once_with('/usr/bin/doas', ['/usr/bin/doas',
                                                *self.expected([BOX, '--network', 'host', *COMMAND])])
 
-    def test_invalid_sandbox_requests_stop_before_authentication(self):
+    def test_invalid_jail_requests_stop_before_authentication(self):
         for tail, message in [
-                ([], 'provide a sandbox program'),
-                (['--file', 'input', '--'], 'provide a sandbox program'),
+                ([], 'provide a program after the jail options'),
+                (['--file', 'input', '--'], 'provide a program after the jail options'),
                 (['--seconds', '20', '-a', '192.0.2.1:80', 'true'], 'unrecognized arguments'),
                 (['--file', 'input'] * 8 + ['--file-as', 'more', '/work/doc', 'true'], 'maximum 8'),
                 (['--network=offline', 'true'], 'duplicate option --network'),
@@ -136,7 +136,7 @@ class Requests(unittest.TestCase):
         self.refuse(['--boxed', *LIVE], 'unrecognized arguments')
         self.access.assert_not_called()
 
-    def test_sandbox_preflight_preserves_program_arguments(self):
+    def test_jail_preflight_preserves_program_arguments(self):
         for separator in ([], ['--']):
             command = [BOX, '--network=host', '--seconds', '20', '--file', 'absent',
                        '--file-as', 'other', '/work/doc', *separator, 'echo',
@@ -151,7 +151,7 @@ class Requests(unittest.TestCase):
         self.exec.assert_not_called()
         self.access.assert_not_called()
 
-    def test_wayland_options_survive_sandbox_preflight(self):
+    def test_wayland_options_survive_jail_preflight(self):
         for flag in ('-w', '--wayland'):
             command = [BOX, '--network', 'host', flag, 'chromium']
             with self.subTest(flag=flag), redirect_stdout(io.StringIO()) as output:
@@ -191,13 +191,13 @@ class Requests(unittest.TestCase):
                 self.refuse([*options, *args], 'arguments exceed terminal frame')
         self.access.assert_not_called()
 
-    def test_frame_lower_bound_matches_guard_at_limit(self):
+    def test_frame_lower_bound_matches_helper_at_limit(self):
         self.enterContext(patch.object(sys, 'path', sys.path.copy()))
-        policy = runpy.run_path(str(ROOT/'guard/lock-guard'))['p']
+        policy = runpy.run_path(str(ROOT/'network/helper'))['p']
         fields = dict(ip='192.0.2.20', port=8080, proto='tcp', seconds=600,
                       cwd='/tmp', argv=['/usr/bin/true', ''])
         minimal = dict(fields, domain=policy.JOB, host='a'*32, boot='b'*32, policy='c'*64,
-                       tag='lg'+'d'*32, cgroup=1, uid=1, gid=1, path='/', executable='e'*64, issued=1)
+                       tag='jn'+'d'*32, cgroup=1, uid=1, gid=1, path='/', executable='e'*64, issued=1)
         fields['argv'][1] = 'x' * (3000 - len(policy.pack(minimal)))
         policy.check_job(minimal, now=1)
         args = ['--preview', '--cwd', fields['cwd'], *ENDPOINT, '--', *fields['argv']]
@@ -205,18 +205,18 @@ class Requests(unittest.TestCase):
             self.assertEqual(self.main(args), 0)
         self.refuse([*args[:-1], args[-1] + 'x'], 'arguments exceed terminal frame')
 
-    def test_missing_guard_or_local_authorization_stops(self):
+    def test_missing_helper_or_local_authorization_stops(self):
         self.access.return_value = False
-        self.refuse(LIVE, 'network guard unavailable', usage=False)
-        self.access.side_effect = lambda path, mode: path == GUARD
+        self.refuse(LIVE, 'network helper unavailable', usage=False)
+        self.access.side_effect = lambda path, mode: path == HELPER
         self.refuse(LIVE, 'doas or sudo required', usage=False)
 
-    def test_no_fallback_when_guard_exec_fails(self):
+    def test_no_fallback_when_helper_exec_fails(self):
         self.uid.return_value = self.euid.return_value = 0
-        self.exec.side_effect = FileNotFoundError(GUARD)
+        self.exec.side_effect = FileNotFoundError(HELPER)
         with self.assertRaises(FileNotFoundError):
             self.main(['--user', 'alice', *LIVE])
-        self.exec.assert_called_once_with(GUARD, self.expected())
+        self.exec.assert_called_once_with(HELPER, self.expected())
 
     def test_no_administrative_or_signer_operations(self):
         for flag in ('--lock', '--unlock', '--trial', '--boot', '--expire', '--probe',
@@ -249,17 +249,17 @@ class Requests(unittest.TestCase):
         for opt in ([], ['--user', 'root'], ['--user', '0']):
             self.refuse([*opt, *LIVE], 'non-root job account')
 
-    def test_guard_parses_the_request_and_propagates_refusal(self):
-        # Use the real guard CLI and status path, stopping at its worker boundary.
+    def test_helper_parses_the_request_and_propagates_refusal(self):
+        # Use the real network helper and status path, stopping at its worker boundary.
         self.uid.return_value = self.euid.return_value = 0
         self.main(['--user', 'alice', *LIVE])
         argv = self.exec.call_args.args[1]
         self.enterContext(patch.object(sys, 'path', sys.path.copy()))
-        cli = runpy.run_path(str(ROOT/'guard/lock-guard'))['cli']
+        cli = runpy.run_path(str(ROOT/'network/helper'))['cli']
         runtime = cli.__globals__['r']
         with patch.object(runtime, 'prepare'), patch.object(runtime, 'submit',
-                side_effect=ValueError('no verified guard')) as submit, \
-                patch.object(subprocess, 'Popen') as launch, self.assertRaisesRegex(ValueError, 'no verified guard'):
+                side_effect=ValueError('no verified network policy')) as submit, \
+                patch.object(subprocess, 'Popen') as launch, self.assertRaisesRegex(ValueError, 'no verified network policy'):
             cli(argv[1:])
         submit.assert_called_once_with('status', check=ANY)
         self.assertTrue(callable(submit.call_args.kwargs['check']))

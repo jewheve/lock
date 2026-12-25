@@ -1,0 +1,15 @@
+# Native owner policy for jail. Use it with the bundled engine.nft.
+# The engine blocks IPv6 on INPUT and OUTPUT. Only IPv4 reaches outbound.
+# Fall through to the time-limited grants and finally the engine's default drop.
+table inet jail {
+    chain outbound {
+        oifname "lo" accept
+
+        # Optional examples. Replace the example ranges before enabling.
+        # ip daddr 192.168.50.0/24 accept
+        # ip daddr 192.168.50.20 tcp dport 631 accept
+    }
+
+    # If you own a FORWARD policy, put the existing rules here as a native
+    # base chain named forward. Do not duplicate a VM manager's dynamic chains.
+}

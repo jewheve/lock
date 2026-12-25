@@ -1,22 +1,23 @@
-# lock
+# jail
 
 **`jail` controls which files and network destinations a Linux program can access.** By default it runs the program and its children in an offline sandbox. You can share a read-only copy of a document or request temporary IPv4 access for one job.
 
-> **Project name**
-> I’ll rename this project to `jail` and move it once I finish development and consider it ready for production. Until then, the repository stays at [jewheve/lock](https://github.com/jewheve/lock). The command is already called `jail`.
+> I’ll rename the [jewheve/lock](https://github.com/jewheve/lock) repository to `jail` and move it once I finish development and consider it ready for production.
 
 | Command | What it does |
 | --- | --- |
-| [`jail PROGRAM`](#try-the-sandbox) | Isolate a program and its children. Works without the network guard. |
+| [`jail PROGRAM`](#try-the-sandbox) | Isolate a program and its children. Works without installing network protection. |
 | `jail -w PROGRAM` | Allow a sandboxed program to use Wayland. |
 | [`jail -a IP:PORT -- PROGRAM`](#preview-a-network-grant-without-privileges) | Request a signed network grant **without sandboxing the program**. |
-| [`jail install`](guard/README.md#3-install-the-files-without-activating-the-guard) | Install network protection from the checkout. Activation is a separate step. |
-| [`jail check`](guard/README.md#5-test-boot-and-verify-ownership) | Verify the active **network** policy and owner socket only. |
-| [`jail uninstall`](guard/README.md#8-troubleshooting-recovery-and-removal) | Remove inactive network components. Keep the launcher and policy history. |
-| [`jail policy`](guard/README.md#4-edit-and-sign-native-nftables-rules) | Manage enrollment, signed revisions and approvals. |
+| [`jail install`](network/README.md#3-install-the-files-without-activation) | Install network protection from the checkout. Activation is a separate step. |
+| [`jail check`](network/README.md#5-test-boot-and-verify-ownership) | Verify the active **network** policy and owner socket only. |
+| [`jail uninstall`](network/README.md#8-troubleshooting-recovery-and-removal) | Remove inactive network components. Keep the launcher and policy history. |
+| [`jail policy`](network/README.md#4-edit-and-sign-native-nftables-rules) | Manage enrollment, signed revisions and approvals. |
+
+Think of network protection as a guard for the host. `jail install` puts the files in place. Activation is separate. After you disable protection and reboot, `jail uninstall` removes those files and keeps the launcher and policy history.
 
 > [!WARNING]
-> **Experimental.** Activating the guard can cut off remote access. The default policy [blocks IPv6](NETWORK-GUARD.md#ipv6-policy), including `::1`. Test the guard only in a disposable VM with console access and a tested snapshot. [Upgrading an existing installation?](#migrating-older-installations)
+> **Experimental.** Activating the network service can cut off remote access. The default policy [blocks IPv6](NETWORK.md#ipv6-policy), including `::1`. Test the network service only in a disposable VM with console access and a tested snapshot. [Upgrading an existing installation?](#migrating-older-installations)
 
 ## Try the sandbox
 
@@ -26,7 +27,7 @@ From the repository root, run this command as a **non-root user**. It leaves the
 ./jail --file README.md head -n 1 /in/README.md
 ```
 
-This prints `# lock` from a private copy of this file. The launcher checks confinement before every launch and stops if it fails. It shares the host kernel. Use a disposable VM when you need a separate kernel.
+This prints `# jail` from a private copy of this file. The launcher checks confinement before every launch and stops if it fails. It shares the host kernel. Use a disposable VM when you need a separate kernel.
 
 Only the first argument selects a network command. To sandbox a program named `install`, `check`, `uninstall` or `policy`, put `--` first, as in `./jail -- install --help`.
 
@@ -84,18 +85,18 @@ Only host mode imports the host's IPv4 DNS servers and CA bundle when available.
 
 ## Preview a network grant without privileges
 
-This prints a JSON request for 20 seconds of TCP access. It does **not** run curl, connect to the destination or contact a guard or signer.
+This prints a JSON request for 20 seconds of TCP access. It does **not** run curl, connect to the destination or contact a network service or signer.
 
 ```sh
 ./jail -a 10.0.0.20:8080 --preview --seconds 20 \
   -- /usr/bin/curl http://10.0.0.20:8080/
 ```
 
-`-a` (also `--allow-only`) requests one signed exception for a numeric IPv4 address and port. The program keeps its ordinary file access. Existing firewall permissions still apply. Without `--preview`, the request requires an active guard and signed approval. It fails without launching the program if verification fails.
+`-a` (also `--allow-only`) requests one signed exception for a numeric IPv4 address and port. The program keeps its ordinary file access. Existing firewall permissions still apply. Without `--preview`, the request requires an active network policy and signed approval. It fails without launching the program if verification fails.
 
 TCP is the default. Use `--proto udp` for UDP. Grants last 10–7,200 seconds and default to 600. Run `./jail -a --help` for all options.
 
-Keep secrets out of arguments. A preview can reject oversized requests early. The guard checks the final 3,000-byte limit after adding the job details.
+Keep secrets out of arguments. A preview can reject oversized requests early. The network checks the final 3,000-byte limit after adding the job details.
 
 For a sandboxed job, specify the grant duration before `--` and the sandbox time limit after `jail --network host`. They default to 600 and 120 seconds respectively.
 
@@ -108,41 +109,39 @@ The client checks launcher option syntax and requires a program before asking fo
 
 ## Network lab procedure
 
-1. In the test VM, follow the [installation and recovery guide](guard/README.md). The default policy allows IPv4 loopback and [tracked replies](NETWORK-GUARD.md#host-connections-and-replies).
-2. Verify the active guard, then [request a signed grant](guard/README.md#6-grant-temporary-access-to-one-job) from a local terminal. The client cannot activate the guard. The program starts only after approval and verification.
+1. In the test VM, follow the [installation and recovery guide](network/README.md). The default policy allows IPv4 loopback and [tracked replies](NETWORK.md#host-connections-and-replies).
+2. Verify the active network policy, then [request a signed grant](network/README.md#6-grant-temporary-access-to-one-job) from a local terminal. The client cannot activate the network service. The program starts only after approval and verification.
 3. To isolate files too, use the installed launcher at `/usr/local/bin/jail` with `-- jail --network host curl …` after the grant options.
 
 **A [network grant](ARCHITECTURE.md#how-a-grant-works) leaves file access unchanged.** Existing firewall permissions still apply. The program can send anything it can read to an allowed destination.
 
 ### Migrating older installations
 
-Replace `sandbox PROGRAM` with `jail PROGRAM` and `allow-network --ip IP --port PORT` with `jail -a IP:PORT`. Use `jail check` for the former network guard status operation. The old launcher’s `--check` probe now runs only in the test suite.
+Replace `sandbox PROGRAM` with `jail PROGRAM` and `allow-network --ip IP --port PORT` with `jail -a IP:PORT`. Use `jail check` to verify network protection only. The old launcher’s `--check` probe now runs only in the test suite.
 
-Finish active jobs and back up the tools, signed policy and revision ledger together. Follow the previous release’s signed disable and removal procedure before replacing an unmanaged installation. Retire its public commands and unit files, preserving enrollment and history. Install the new build from a trusted checkout and update the trusted signer. Obtain fresh `lock-job-v2` approvals because the launcher's path and digest have changed.
-
-**Upgrading from before IPv6 enforcement?** [Sign and stage the new engine revision](guard/README.md#upgrading-the-fixed-engine) before rebooting.
+**Existing network installations require a migration.** Even if your launcher is already called `jail`, this release uses a different firewall table, engine digest and signature namespaces. [Retire the previous installation offline](network/README.md#migrating-from-the-previous-release) before installing this build. Enroll the host again, sign a new policy and obtain fresh job approvals. Standalone launcher users can skip network enrollment.
 
 ## Verification
 
-As an ordinary user, run these checks before activating the guard. The full suite needs Bubblewrap, IPv4 loopback and the [guard build dependencies](guard/README.md#requirements).
+As an ordinary user, run these checks before activating the network service. The full suite needs Bubblewrap, IPv4 loopback and the [network build dependencies](network/README.md#requirements).
 
 ```sh
 /usr/bin/python3 -IBS -m unittest discover -s tests -v
-make -C guard test
+make -C network test
 ```
 
 Without Bubblewrap, you can still run the file and resolver checks.
 
 ```sh
-/usr/bin/python3 -IBS -m unittest discover -s tests -p test_sandbox.py -k SnapshotTests
+/usr/bin/python3 -IBS -m unittest discover -s tests -p test_jail.py -k SnapshotTests
 ```
 
 ### What if a process gains root?
 
-In [isolated tests](guard/VALIDATION.md), a root process could change a control firewall table. The guard's table rejected the same six operations. This protection depends on the boot chain, service manager and owner socket. Indirect access through another service may still be possible. The sandbox assumes a trusted host administrator.
+In [isolated tests](network/VALIDATION.md), a root process could change a control firewall table. The firewall's table rejected the same six operations. This protection depends on the boot chain, service manager and owner socket. Indirect access through another service may still be possible. The sandbox assumes a trusted host administrator.
 
-See the [threat model](ARCHITECTURE.md#network-threat-model) and [open release checks](guard/ACCEPTANCE.md) for the limits of these results.
+See the [threat model](ARCHITECTURE.md#network-threat-model) and [open release checks](network/ACCEPTANCE.md) for the limits of these results.
 
 ---
 
-[Security reporting](SECURITY.md) · [Architecture](ARCHITECTURE.md) · [Network policy](NETWORK-GUARD.md) · [Engineering references](guard/REFERENCES.md) · [Roadmap](ROADMAP.md)
+[Security reporting](SECURITY.md) · [Architecture](ARCHITECTURE.md) · [Network policy](NETWORK.md) · [Engineering references](network/REFERENCES.md) · [Roadmap](ROADMAP.md)

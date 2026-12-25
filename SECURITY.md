@@ -1,6 +1,6 @@
 # Security and reporting
 
-This is an experimental Linux project. Use a disposable VM with an independent console and a tested recovery snapshot for live guard tests. Keep sensitive systems and remote servers out of the lab.
+This is an experimental Linux project. Use a disposable VM with an independent console and a tested recovery snapshot for live network tests. Keep sensitive systems and remote servers out of the lab.
 
 ## Report a security concern
 
@@ -11,7 +11,7 @@ In private, include the commit, distribution, kernel, relevant tool versions, ex
 ## What the project protects
 
 - [Sandbox](ARCHITECTURE.md#sandbox-threat-model) confines ordinary users' programs. The CLI starts offline. GUI jobs trust the Wayland peer. Host mode exposes services and destinations allowed by host policy.
-- [Network guard](guard/README.md#security-boundary) applies packet policy in the host network namespace. Table ownership depends on a trusted boot, verifier, system manager, cgroups and owner socket. The guard cannot protect a compromised host by itself.
+- [Network protection](network/README.md#security-boundary) applies packet policy in the host network namespace. Table ownership depends on a trusted boot, verifier, system manager, cgroups and owner socket. The network service cannot protect a compromised host by itself.
 - A signed job authorizes the initial executable, arguments, directory and network exception. Programs can read other files and load code according to their ordinary permissions unless confined separately.
 
-See the [release checks](guard/ACCEPTANCE.md), [lab evidence](guard/VALIDATION.md) and [offline recovery procedure](guard/README.md#8-troubleshooting-recovery-and-removal) before evaluating a build.
+See the [release checks](network/ACCEPTANCE.md), [lab evidence](network/VALIDATION.md) and [offline recovery procedure](network/README.md#8-troubleshooting-recovery-and-removal) before evaluating a build.

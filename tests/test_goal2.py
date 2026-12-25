@@ -16,9 +16,9 @@ import time
 import unittest
 from unittest.mock import Mock, call, patch
 
-GUARD = Path(__file__).resolve().parents[1] / 'guard'
-sys.path.insert(0, str(GUARD))
-sys.path.insert(0, str(GUARD/'tests'))
+NETWORK = Path(__file__).resolve().parents[1] / 'network'
+sys.path.insert(0, str(NETWORK))
+sys.path.insert(0, str(NETWORK/'tests'))
 import nf
 import policy as p
 import runtime as r
@@ -37,7 +37,7 @@ class Goal2(unittest.TestCase):
                    env=p.ENV, timeout=15, check=True)
         cls.public = p.keyline(cls.admin.with_suffix('.pub').read_text())
         policy = dict(domain=p.POLICY, host='a'*32, revision=1, previous=p.ZERO,
-                      action='apply', rules=(GUARD/'guard.nft').read_text(),
+                      action='apply', rules=(NETWORK/'policy.nft').read_text(),
                       engine=p.sha(p.ENGINE.read_bytes()),
                       grant_key=p.keyline(cls.jobs.with_suffix('.pub').read_text()))
         cls.envelope = p.sign(policy, cls.admin, p.POLICY)
@@ -70,7 +70,7 @@ class Goal2(unittest.TestCase):
         self.assertEqual(self.baseline['status'], 'owned')
 
     def challenge(self, index=1, **changes):
-        tag = 'lg' + format(index, '032x')
+        tag = 'jn' + format(index, '032x')
         self.groups[tag] = (5000 + index, True)
         job = dict(domain=p.JOB, host='a'*32, boot=self.boot, policy=self.digest, tag=tag,
                    cgroup=5000 + index, uid=1200, gid=1200, cwd='/', path='/usr/bin/true',
@@ -103,7 +103,7 @@ class Goal2(unittest.TestCase):
         try:
             packet = ('\n'.join(answers) + '\n').encode('ascii')
             self.assertEqual(os.write(master, packet), len(packet))
-            result = sp.run([str(GUARD/'lock-guard'), *args], stdin=slave, capture_output=True,
+            result = sp.run([str(NETWORK/'helper'), *args], stdin=slave, capture_output=True,
                             preexec_fn=attach_terminal, env=p.ENV, timeout=15)
             os.set_blocking(master, False)
             with os.fdopen(master, 'rb', buffering=0, closefd=False) as terminal:
@@ -117,14 +117,14 @@ class Goal2(unittest.TestCase):
     def test_cli_policy_and_job_round_trip(self):
         dest = r.RUN/'signed.json'
         result = self.signer(['sign', '--host', 'a'*32, '--revision', '1',
-                              '--rules', GUARD/'guard.nft', '--key', self.admin,
+                              '--rules', NETWORK/'policy.nft', '--key', self.admin,
                               '--grants', self.jobs.with_suffix('.pub'), '--out', dest], ['SIGN'])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b'Policy digest ' + self.digest.encode() + b'\n')
         review, prompt, _ = self.review.partition(b'Type SIGN')
         self.assertTrue(prompt)
         self.assertIn(b'chain outbound', review)
-        self.assertIn(b'guard_output', review)
+        self.assertIn(b'jail_output', review)
         policy = p.verify(p.parse(dest.read_bytes()), self.public, p.POLICY, r.RUN)
         self.assertEqual(p.sha(p.pack(policy)), self.digest)
         job = self.challenge()
@@ -147,7 +147,7 @@ class Goal2(unittest.TestCase):
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
-        command = [GUARD/'lock-guard', 'approve', '--host', 'a'*32, '--policy', self.digest,
+        command = [NETWORK/'helper', 'approve', '--host', 'a'*32, '--policy', self.digest,
                    '--key', self.jobs]
         with sp.Popen(command, stdin=slave, stdout=sp.PIPE, stderr=sp.PIPE, env=p.ENV,
                       start_new_session=True,
@@ -212,7 +212,7 @@ class Goal2(unittest.TestCase):
         job = self.challenge()
         approved = self.approve(job)
         for field, value in dict(uid=0, gid=0, cgroup=5002, ip='192.0.2.3', port=18082,
-                                 host='f'*32, boot='c'*32, policy='d'*64, tag='lg'+'2'*32,
+                                 host='f'*32, boot='c'*32, policy='d'*64, tag='jn'+'2'*32,
                                  issued=job['issued'] - 1,
                                  proto='tcp', seconds=40, cwd='/tmp', argv=['/usr/bin/false'],
                                  path='/usr/bin/false', executable='0'*64).items():
