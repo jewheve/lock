@@ -1,34 +1,25 @@
-# Project instructions
+# Project rules
 
-## Scope
+- Use English for all changes and commit messages. Support Linux and Wayland only. Security comes first.
+- Stay within scope. Read only relevant files. Implement roadmap items only on request.
+- Choose the simplest clean solution with minimal dependencies. Challenge it by comparing alternatives against the same requirements until none offers a meaningful improvement. You may ask other agents for independent reviews.
 
-- Use English for all project changes, including code, comments, messages, documentation and commit messages.
-- Target Linux and Wayland only. Prioritize security over convenience, compatibility and performance.
-- Stay within the requested scope. Read only the relevant code and documentation. Treat ROADMAP.md items as proposals until requested.
+## Changes requiring prior explicit owner approval
 
-## Choosing a solution
-
-- Start with the simplest clean design that meets the requirements. Avoid unnecessary dependencies and complexity.
-- Challenge your preferred approach. Look for a simpler or safer alternative and compare both against the same requirements. Repeat until no meaningful improvement remains.
-- You may use multiple agents to critique alternatives independently.
-- Before a large change or a workaround, explain the trade-offs, the alternatives considered and why a smaller or cleaner solution falls short. Wait for the owner's explicit approval.
-- Never dismiss an alternative solely because it takes more work. Support claims that no viable alternative exists with concrete technical evidence.
-- If you spot a worthwhile cleanup of the code or project structure, propose it separately to the owner. Explain the benefit and wait for explicit approval before implementing it.
+- Making large changes or using workarounds. Explain trade-offs and give technical reasons why cleaner alternatives fall short. Effort alone is never enough.
+- Implementing extra cleanup. Propose it separately and explain the benefit.
+- Weakening isolation, expanding permissions or editing these instructions.
 
 ## Security
 
-- Follow [Goal 2](ARCHITECTURE.md#network-threat-model) for the network guard. Block unapproved traffic and unauthorized direct firewall changes, including by host root. Goal 1 remains a research topic.
-- Deny access by default, grant only necessary privileges and fail closed if required protections cannot be enforced.
-- Preserve privilege separation, signature verification, replay protection and kernel-enforced grant expiry.
-- Get explicit owner approval before weakening isolation or expanding permissions. Consider failures, interruption, concurrency, child processes and cleanup.
-- Protect secrets and follow SECURITY.md for private reporting of suspected vulnerabilities.
+- Follow [Goal 2](ARCHITECTURE.md#network-threat-model). Block unapproved traffic and unauthorized direct firewall changes, even by host root. Goal 1 is research only.
+- Deny by default. Enforce least privilege and fail closed. Preserve privilege separation, signature checks, replay protection and kernel-enforced grant expiry.
+- Account for failure, interruption, concurrency, child processes and cleanup.
+- Protect secrets. Report suspected vulnerabilities privately per SECURITY.md.
 
-## Testing and review
+## Review and testing
 
-- Review the diff for small edits and work in progress. Run tests only if explicitly requested.
-- After a major change, propose relevant tests and wait for explicit user approval. A request to run specific tests authorizes those tests only.
-- Check workflow triggers before pushing. Obtain approval before triggering CI, including through a push. Do not wait for lengthy CI runs unless requested.
-- Never weaken tests to make them pass. Report skipped, simulated and unverified results accurately.
-- Update affected documentation and guard/SHA256SUMS when covered files change. Review the final diff.
-- Follow guard/ACCEPTANCE.md before claiming production readiness.
-- Change these instructions only with explicit owner approval.
+- Review the final diff. Update affected docs and guard/SHA256SUMS when covered files change.
+- Propose tests after major changes. Run only tests the user explicitly approves. Check CI triggers before pushing and obtain approval for any runs. Wait for lengthy CI only on request.
+- Never weaken tests to pass. Flag skipped, simulated or unverified results.
+- Require evidence per guard/ACCEPTANCE.md before claiming production readiness.
