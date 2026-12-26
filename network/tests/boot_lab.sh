@@ -52,5 +52,6 @@ timeout 900 qemu-system-x86_64 -no-user-config -nodefaults -accel tcg -cpu max \
   -append 'root=/dev/vda rw console=ttyS0 quiet panic=-1 jail.test2=1' | tee "$work/serial"
 grep -q '^PASS matrix pcap matched 12 UDP markers, zero kernel drops' "$work/serial"
 grep -q '^PASS expiry pcap matched 3 TCP markers, zero kernel drops' "$work/serial"
+grep -q '^PASS signed-tcp pcap matched 2 TCP markers, zero kernel drops' "$work/serial"
 grep -q '^PASS signed pcap matched 5 UDP markers, zero kernel drops' "$work/serial"
 grep -q '^PASS Test 2 completed all guest boots' "$work/serial"

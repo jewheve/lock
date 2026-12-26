@@ -63,7 +63,7 @@ def capture(label, expected):
     need(Path('/sys/class/dmi/id/product_name').read_text().strip() == 'jail-test-2'
          and 'jail.test2=1' in Path('/proc/cmdline').read_text().split()
          and os.getuid() == 0, 'capture requires the dedicated test guest')
-    proto = 'tcp' if label == 'expiry' else 'udp'
+    proto = 'tcp' if label in ('expiry', 'signed-tcp') else 'udp'
     if label in ('matrix', 'expiry'):
         need(os.stat('/proc/self/ns/net').st_ino != os.stat('/proc/1/ns/net').st_ino,
              'capture outside the peer namespace')
@@ -71,9 +71,12 @@ def capture(label, expected):
         ports = 'dst port 18080 or src port 18022' if label == 'expiry' else 'dst port 18081 or dst port 18082'
         scope = f'dst host 192.0.2.2 and ({ports})'
     else:
-        need(label == 'signed', 'unknown capture')
+        need(label in ('signed', 'signed-tcp'), 'unknown capture')
         prefix, device, source = ['/usr/sbin/ip', 'netns', 'exec', 'server'], 'eth0', '198.51.100.1'
-        scope = '(dst host 198.51.100.20 or dst host 198.51.100.21) and (dst port 8080 or dst port 443)'
+        if label == 'signed-tcp':
+            scope = 'dst host 198.51.100.20 and dst port 8081'
+        else:
+            scope = '(dst host 198.51.100.20 or dst host 198.51.100.21) and (dst port 8080 or dst port 443)'
     command = [*prefix, 'tcpdump', '--immediate-mode', '-i', device, '-p', '-n', '-s', '96', '-U', '-w', '-',
                f'ip and {proto} and src host {source} and {scope}']
     with sp.Popen(command, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0,

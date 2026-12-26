@@ -39,6 +39,14 @@ class PacketEvidence(unittest.TestCase):
         data = HEADER + tcp_record(b'') + tcp_record(options=b'\x01' * 12)
         self.assertEqual(verify(data, STATS, SOURCE, [(PEER, 18080, ord('X'))], 'tcp'), 1)
 
+    def test_signed_tcp_needs_both_controls_and_no_late_payload(self):
+        expected = [(PEER, 8081, ord(m)) for m in 'XZ']
+        x, y, z = (tcp_record(bytes([m]), port=8081) for m in b'XYZ')
+        self.assertEqual(verify(HEADER + x + z, STATS, SOURCE, expected, 'tcp'), 2)
+        for body in (x, z, x + y + z, x + x):
+            with self.subTest(size=len(body)), self.assertRaises(ValueError):
+                verify(HEADER + body, STATS, SOURCE, expected, 'tcp')
+
     def test_tcp_requires_only_expected_data(self):
         for body in (tcp_record(b''), tcp_record() + tcp_record(b'Y'), tcp_record() * 2,
                      tcp_record(b'XY'), tcp_record(port=18081), tcp_record(offset=4),

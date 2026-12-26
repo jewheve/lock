@@ -90,8 +90,8 @@ def network():
     Path('/proc/sys/net/ipv4/ip_forward').write_text('1\n')
     server = """
 import select, socket
-ports = []
-for port in (80, 443, 8080):
+ports, streams = [], []
+for port in (80, 443, 8080, 8081):
     sock = socket.socket()
     sock.bind(('198.51.100.20', port))
     sock.listen()
@@ -102,7 +102,18 @@ for address, port in [('198.51.100.20', 8080), ('198.51.100.20', 443), ('198.51.
     ports.append(sock)
 print('ready', flush=True)
 while True:
-    for s in select.select(ports, [], [])[0]:
+    for s in select.select(ports + streams, [], [])[0]:
+        if s in streams:
+            marker = s.recv(1)
+            if marker:
+                s.sendall(marker)
+            else:
+                streams.remove(s)
+                s.close()
+            continue
+        if s.getsockname()[1] == 8081:
+            streams.append(s.accept()[0])
+            continue
         if s.type == socket.SOCK_DGRAM:
             data, source = s.recvfrom(32)
             s.sendto(data, source)
@@ -314,6 +325,41 @@ print('REACHED', flush=True)
     print('PASS jail -a requested a signed job, child twice on 8080, wrong port denied, sibling UID 1200 and root denied during grant')
 
 
+def signed_tcp_expiry(status):
+    # The first signed sandbox must stay alive to attempt Y on its original
+    # connection after expiry. A fresh grant then proves the peer is still up.
+    workload = """
+import socket, sys, time
+marker = sys.argv[1].encode()
+with socket.create_connection(('198.51.100.20', 8081), timeout=2) as conn:
+    conn.sendall(marker)
+    if conn.recv(1) != marker:
+        sys.exit('missing TCP echo')
+    if marker == b'X':
+        time.sleep(11)
+        try:
+            conn.sendall(b'Y')
+            conn.recv(1)
+        except (PermissionError, TimeoutError):
+            pass
+        else:
+            sys.exit('unexpected response or EOF after expiry')
+print('TCP JOB OK')
+"""
+    expected = [(TARGET, 8081, ord(m)) for m in 'XZ']
+    with capture('signed-tcp', expected):
+        for marker in ('X', 'Z'):
+            argv = [JAIL, '--network', 'host', '/usr/bin/python3', '-IS', '-c', workload, marker]
+            with challenge(status, 8081, argv, seconds=10) as (pid, fd, msg):
+                approve(fd, msg)
+                code, output = finish(pid, fd)
+                need(code == 0 and b'TCP JOB OK' in output.splitlines() and
+                     b'unconfirmed' not in output, 'signed TCP job or cleanup failed: ' + marker)
+            need(tcp_grants() == 0, 'TCP grant left after signed job')
+    need(network_command('status') == status, 'owner changed after signed TCP expiry')
+    print('PASS signed sandbox TCP expiry and fresh grant')
+
+
 def signed_udp(status):
     job = '/usr/local/lib/jail-lab/udp_job.py'
     checkpoint = Path('/run/jail-udp-resume')
@@ -379,6 +425,7 @@ def exercise():
         approved_job(status)
         for sig in signals:
             interrupted_jail(status, sig)
+        signed_tcp_expiry(status)
         signed_udp(status)
         check_paths()
         need(server.poll() is None and network_command('status') == status, 'lost peer or owner')

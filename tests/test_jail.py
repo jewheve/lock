@@ -1,10 +1,12 @@
 """Real unprivileged launches. Run on a Linux host with user namespaces."""
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import platform
 import resource
 import runpy
+import select
 import signal
 import socket
 import subprocess
@@ -411,6 +413,24 @@ with socket.socket() as server:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, chosen.read_bytes())
 
+    def test_large_snapshots_reach_the_program_intact(self):
+        # Cross both former byte caps and end with a partial copy chunk.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'large'
+            digest = hashlib.sha256()
+            with path.open('wb') as out:
+                for i in range(16):
+                    block = bytes([i]) * (1024 * 1024)
+                    out.write(block)
+                    digest.update(block)
+                out.write(b'end')
+                digest.update(b'end')
+            result = launch('--file', path, '--file-as', path, '/work/second',
+                            '/usr/bin/sha256sum', '/in/large', '/work/second')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = digest.hexdigest().encode()
+            self.assertEqual(result.stdout, expected + b'  /in/large\n' + expected + b'  /work/second\n')
+
     def test_input_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'تقرير 2026.txt'
@@ -581,6 +601,27 @@ for fd in range(3, 256):
             self.assertEqual(output.tell(), 16*1024*1024 + 3)
             output.seek(-3, os.SEEK_END)
             self.assertEqual(output.read(), b'end')
+
+    def test_interrupt_with_stalled_output(self):
+        # The producer keeps the pipe busy. Signal only the launcher, leaving
+        # the reader open, and observe Bubblewrap's exit via a stable pidfd.
+        args = [JAIL, 'python3', '-IS', '-c', 'import os\nwhile True: os.write(1, bytes(65536))']
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              pipesize=4096) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(os.read(proc.stdout.fileno(), 1), b'\0')
+                child, = subprocess.check_output(
+                    ['ps', '-o', 'pid=', '--ppid', str(proc.pid)], timeout=3).split()
+                pidfd = os.pidfd_open(int(child))
+                self.addCleanup(os.close, pidfd)
+                self.assertFalse(select.select([pidfd], [], [], 0)[0])
+                proc.send_signal(signal.SIGINT)
+                self.assertEqual(proc.wait(timeout=5), 130)
+                self.assertTrue(select.select([pidfd], [], [], 2)[0])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     def test_closed_output_pipe_stops_running_job(self):
         # The launcher must clean up without waiting for the program to finish.
