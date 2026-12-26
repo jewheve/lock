@@ -21,7 +21,7 @@ Experimental build for review. Start in a disposable VM with an independent cons
 
 [Test 2](VALIDATION.md) exercised direct changes by a separate UID 0 process with effective `CAP_NET_ADMIN`. Six operations succeeded on a control copy and failed on the owned table. This depends on maintaining ownership of the Netfilter socket. Closing its last reference leaves a persistent table without that protection.
 
-An administrator who can replace the verifier or trusted keys, control PID 1, pass the socket to another process or change cgroup membership can undermine this design. Restrict those powers through independent system policy and review the boot path. This build includes no deployment-ready SELinux or AppArmor policy. It cannot guarantee protection against delegation to another service, routing changes or denial of service.
+An administrator who can replace the verifier or trusted keys, control PID 1, pass the socket to another process or change cgroup membership can undermine this design. Restrict those powers through independent system policy and review the boot path. This build includes no deployment-ready SELinux or AppArmor policy. It cannot guarantee protection against delegation to another service or routing changes. [Host availability and traffic rate limits](../SECURITY.md#resource-usage-and-availability) are outside its scope.
 
 ## Requirements
 
