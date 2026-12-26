@@ -81,9 +81,9 @@ class Requests(unittest.TestCase):
             launch = self.dispatch.__globals__['run']
             for cmd in ('install', 'uninstall', 'check', 'policy', '-a'):
                 self.assertEqual(self.dispatch(['--', cmd, '-a', 'check']), 42)
-                launch.assert_called_with([cmd, '-a', 'check'], [], 120, False, None, False, 'offline')
+                launch.assert_called_with([cmd, '-a', 'check'], [], False, None, False, 'offline')
             self.dispatch(['-w', 'some-app', '-a', 'check'])
-            launch.assert_called_with(['some-app', '-a', 'check'], [], 120, True, None, False, 'offline')
+            launch.assert_called_with(['some-app', '-a', 'check'], [], True, None, False, 'offline')
         self.exec.assert_not_called()
         self.access.assert_not_called()
 
@@ -123,11 +123,11 @@ class Requests(unittest.TestCase):
         for tail, message in [
                 ([], 'provide a program after the jail options'),
                 (['--file', 'input', '--'], 'provide a program after the jail options'),
-                (['--seconds', '20', '-a', '192.0.2.1:80', 'true'], 'unrecognized arguments'),
+                (['-a', '192.0.2.1:80', 'true'], 'unrecognized arguments'),
                 (['--file', 'input'] * 8 + ['--file-as', 'more', '/work/doc', 'true'], 'maximum 8'),
                 (['--network=offline', 'true'], 'duplicate option --network'),
-                (['--seconds', '2', '--seconds=3', 'true'], 'duplicate option --seconds'),
-                (['--seconds', '0', 'true'], '1..3600'),
+                (['--seconds', '20', 'true'], 'unrecognized arguments: --seconds'),
+                (['--seconds=20', 'true'], 'unrecognized arguments: --seconds'),
                 (['--bundle', '/opt/a', '--bundle', '/opt/b', 'true'], 'duplicate option --bundle'),
                 (['--file-as', 'input'], 'expected 2 arguments')]:
             for mode in ([], ['--preview']):
@@ -138,12 +138,14 @@ class Requests(unittest.TestCase):
 
     def test_jail_preflight_preserves_program_arguments(self):
         for separator in ([], ['--']):
-            command = [BOX, '--network=host', '--seconds', '20', '--file', 'absent',
+            command = [BOX, '--network=host', '--file', 'absent',
                        '--file-as', 'other', '/work/doc', *separator, 'echo',
                        '--network', 'offline', '--network=host', '--seconds=0', '--file-as']
             with self.subTest(separator=separator), redirect_stdout(io.StringIO()) as output:
-                self.main(['--preview', *ENDPOINT, '--', *command])
-                self.assertEqual(json.loads(output.getvalue())['argv'], command)
+                self.main(['--preview', *ENDPOINT, '--seconds', '20', '--', *command])
+                job = json.loads(output.getvalue())
+                self.assertEqual(job['seconds'], 20)
+                self.assertEqual(job['argv'], command)
         command = [BOX, '--network', 'host', '--exec-file', 'install', '--help']
         with redirect_stdout(io.StringIO()) as output:
             self.main(['--preview', *ENDPOINT, '--', *command])

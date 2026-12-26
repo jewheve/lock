@@ -97,16 +97,62 @@ class SnapshotTests(unittest.TestCase):
         data = b'nameserver 2001:db8::1\nnameserver invalid\n' + valid + b'nameserver 192.0.2.4\n'
         self.assertEqual(resolvers(data), valid)
 
-    def test_snapshot_is_a_copy(self):
-        snapshot = runpy.run_path(str(JAIL))['snapshot']
+    def snapshot_fd(self, box):
+        fd = box['new_memfd']('test-snapshot')
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def test_snapshot_is_sealed_and_rewound(self):
+        box = runpy.run_path(str(JAIL))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'chosen'
-            path.write_bytes(b'first')
-            data = snapshot(str(path))
-            path.write_bytes(b'second')
-            self.assertEqual(data, b'first')
+            for data in (b'', b'first'):
+                with self.subTest(data=data):
+                    path.write_bytes(data)
+                    fd = self.snapshot_fd(box)
+                    box['snapshot'](path, fd)
+                    path.write_bytes(b'second')
+                    self.assertEqual(os.read(fd, 16), data)
+                    with self.assertRaises(PermissionError):
+                        os.write(fd, b'x')
 
-    def test_snapshot_name_and_size_limits(self):
+    def test_large_snapshot_keeps_last_partial_chunk(self):
+        box = runpy.run_path(str(JAIL))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'large'
+            with path.open('wb') as source:
+                source.seek(16 * 1024 * 1024)
+                source.write(b'end')
+            fd = self.snapshot_fd(box)
+            box['snapshot'](path, fd)
+            self.assertEqual(os.fstat(fd).st_size, path.stat().st_size)
+            self.assertEqual(os.pread(fd, 4, path.stat().st_size - 4), b'\0end')
+
+    def test_snapshot_rejects_changing_input(self):
+        box = runpy.run_path(str(JAIL))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'input'
+            original_write = os.write
+
+            def change_source(fd, data):
+                path.write_bytes(replacement)
+                return original_write(fd, data)
+
+            for replacement in (b'', b'longer'):
+                with self.subTest(replacement=replacement):
+                    path.write_bytes(b'first')
+                    fd = self.snapshot_fd(box)
+                    with patch('os.write', side_effect=change_source):
+                        with self.assertRaisesRegex(ValueError, 'unstable or incomplete input'):
+                            box['snapshot'](path, fd)
+
+    def test_snapshot_rejects_short_write(self):
+        box = runpy.run_path(str(JAIL))
+        fd = self.snapshot_fd(box)
+        with patch('os.write', return_value=0), self.assertRaisesRegex(ValueError, 'short memfd write'):
+            box['snapshot'](JAIL, fd)
+
+    def test_snapshot_names(self):
         box = runpy.run_path(str(JAIL))
         with tempfile.TemporaryDirectory() as tmp:
             for name in ('-option', 'a' * 129):
@@ -115,11 +161,6 @@ class SnapshotTests(unittest.TestCase):
             hidden = launch('--file', Path(tmp) / '.hidden', 'true')
             self.assertEqual(hidden.returncode, 2)
             self.assertIn(b'use --file-as', hidden.stderr)
-            path = Path(tmp) / 'oversized'
-            with path.open('wb') as f:
-                f.truncate(16 * 1024 * 1024 + 1)
-            with self.assertRaisesRegex(ValueError, '16 MiB'):
-                box['snapshot'](str(path))
 
     def test_snapshot_unicode_and_spaces(self):
         box = runpy.run_path(str(JAIL))
@@ -130,13 +171,6 @@ class SnapshotTests(unittest.TestCase):
                                  [(src, '/in/' + name, False)])
         with self.assertRaisesRegex(ValueError, 'ASCII executable'):
             box['input_layout']([], 'تقرير')
-
-    def test_snapshot_budget_before_read(self):
-        snapshot = runpy.run_path(str(JAIL))['snapshot']
-        with patch('builtins.open') as reader:
-            with self.assertRaisesRegex(ValueError, 'aggregate input'):
-                snapshot(str(JAIL), remaining=1)
-            reader.assert_not_called()
 
     def test_destination_boundaries(self):
         layout = runpy.run_path(str(JAIL))['input_layout']
@@ -275,20 +309,26 @@ with socket.socket() as server:
 
     def test_conflicting_options_fail_before_launch(self):
         for option, first, second in [('--network', 'offline', 'host'),
-                                      ('--seconds', '5', '120'),
                                       ('--bundle', '/opt/a', '/opt/b')]:
             with self.subTest(option=option):
                 result = launch(option, first, option + '=' + second, '--file', 'missing', 'true')
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(f'duplicate option {option}'.encode(), result.stderr)
-        self.assertIn(b'time must be', launch('--seconds=0', 'true').stderr)
         for args in (['--check'], ['--bundle=', '--check'], ['--file-as', JAIL, '/in/x', '--check']):
             self.assertEqual(launch(*args).returncode, 2)
 
+    def test_sandbox_rejects_grant_duration(self):
+        for options in (['--seconds', '20'], ['--seconds=20']):
+            with self.subTest(options=options):
+                result = launch(*options, 'echo', 'unexpected')
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b'unrecognized arguments: --seconds', result.stderr)
+                self.assertEqual(result.stdout, b'')
+
     def test_program_arguments_can_repeat_launcher_options(self):
-        result = launch('--seconds', '10', '--', 'echo', '--seconds', '1', '--seconds=2')
+        result = launch('--network', 'offline', '--', 'echo', '--network=host', '--seconds', '1', '--seconds=2')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, b'--seconds 1 --seconds=2\n')
+        self.assertEqual(result.stdout, b'--network=host --seconds 1 --seconds=2\n')
 
     def test_wayland_access_requires_a_launcher_option(self):
         with patch.dict(os.environ, WAYLAND_DISPLAY='invalid'):
@@ -323,16 +363,20 @@ with socket.socket() as server:
     def test_wrong_mode_filter_stops_before_exec(self):
         self.assert_filter_refused(True, 'offline')
 
-    def test_tighter_inherited_limit(self):
+    def test_inherited_resource_limits(self):
+        limits = ['RLIMIT_AS', 'RLIMIT_CPU', 'RLIMIT_FSIZE', 'RLIMIT_MEMLOCK',
+                  'RLIMIT_NOFILE', 'RLIMIT_NPROC']
+        expected = {name: resource.getrlimit(getattr(resource, name)) for name in limits}
+        expected['RLIMIT_NOFILE'] = (64, expected['RLIMIT_NOFILE'][1])
+
         def tighten():
-            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+            resource.setrlimit(resource.RLIMIT_NOFILE, expected['RLIMIT_NOFILE'])
 
         result = launch('python3', '-IS', '-c',
-                        'import resource as r; print(r.getrlimit(r.RLIMIT_NOFILE))',
-                        preexec_fn=tighten)
+                        'import resource as r, sys; print({n: r.getrlimit(getattr(r, n)) for n in sys.argv[1:]})',
+                        *limits, preexec_fn=tighten)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), b'(64, 64)')
+        self.assertEqual(result.stdout.strip(), repr(expected).encode())
 
     def test_inherited_sigchld_ignore_preserves_failure(self):
         result = launch('sh', '-c', 'exit 42',
@@ -527,27 +571,25 @@ for fd in range(3, 256):
             os.close(slave)
             os.close(master)
 
-    def test_output_budget(self):
-        result = subprocess.run(
-            [JAIL, 'python3', '-IS', '-c',
-             'import os; os.write(1, bytes(16*1024*1024+1))'],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10)
-        self.assertEqual(result.returncode, 125, result.stderr)
-        self.assertIn(b'output limit reached', result.stderr)
+    def test_large_output_is_complete(self):
+        with tempfile.TemporaryFile() as output:
+            result = subprocess.run(
+                [JAIL, 'python3', '-IS', '-c',
+                 'import sys; sys.stdout.buffer.write(bytes(16*1024*1024) + b"end")'],
+                stdout=output, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.tell(), 16*1024*1024 + 3)
+            output.seek(-3, os.SEEK_END)
+            self.assertEqual(output.read(), b'end')
 
-    def test_deadline_with_full_output_pipe_and_blocked_alarm(self):
-        def prepare_pipe():
-            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
-            os.set_blocking(2, blocking)
-
-        # Keep the pipe open but don't drain it, including the diagnostic.
-        args = [JAIL, '--seconds', '1', 'python3', '-IS', '-c',
-                'import os; os.write(2, b"x" * (2**22))']
+    def test_closed_output_pipe_stops_running_job(self):
+        # The launcher must clean up without waiting for the program to finish.
         for blocking in (True, False):
-            with self.subTest(blocking=blocking), subprocess.Popen(
-                    args, preexec_fn=prepare_pipe, stderr=subprocess.PIPE) as process:
-                try:
-                    self.assertEqual(process.wait(timeout=5), 124)
-                finally:
-                    if process.poll() is None:
-                        process.kill()
+            reader, writer = os.pipe()
+            os.close(reader)
+            with self.subTest(blocking=blocking), os.fdopen(writer, 'wb') as output:
+                os.set_blocking(writer, blocking)
+                result = subprocess.run(
+                    [JAIL, 'python3', '-IS', '-c', 'import os, time; os.write(1, b"x"); time.sleep(60)'],
+                    stdout=output, stderr=subprocess.PIPE, timeout=10)
+                self.assertEqual(result.returncode, 141, result.stderr)

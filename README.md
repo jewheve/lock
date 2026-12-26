@@ -53,9 +53,9 @@ Use `--file` to copy a file to `/in/` under its original name. Use `--file-as` f
 The program can read the entire copy, including embedded metadata. It cannot edit the original. Choose configuration paths carefully because applications may load those files automatically.
 
 <details>
-<summary>File names, reserved paths and size limits</summary>
+<summary>File names, reserved paths and storage</summary>
 
-- Share up to eight regular files. Source paths cannot contain symlinks. Each copy is limited to 16 MiB, with 32 MiB total including any `--exec-file` snapshot.
+- Share up to eight regular files. Source paths cannot contain symlinks. The launcher copies each file in chunks. Large files, including sparse files, still need space for the full snapshot and a temporary copy during setup.
 - Destination names support Unicode letters, numbers, combining marks, spaces and `_.-()`. Start each component with a letter, number or underscore, optionally after one dot. Each component allows 128 characters and 255 bytes at most.
 - Empty components, `.`, `..`, trailing spaces and conflicting paths are rejected. The launcher reserves `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/dev`, `/proc`, `/sys`, `/run`, `/var/run`, `/var/tmp` and the selected `--bundle` tree.
 - `--exec-file` runs a copy of an executable with a simple ASCII filename. Renaming a copy does not hide its source path from the command line or a signed request.
@@ -64,7 +64,7 @@ The program can read the entire copy, including embedded metadata. It cannot edi
 
 ### Choose a network mode
 
-Put sandbox options before the program. Use `--network`, `--bundle` and `--seconds` at most once each. You can repeat `--file` and `--file-as`. Run `./jail --help` for all options.
+Put sandbox options before the program. Use `--network` and `--bundle` at most once each. You can repeat `--file` and `--file-as`. Run `./jail --help` for all options.
 
 | Option | Network access |
 | --- | --- |
@@ -75,11 +75,11 @@ Put sandbox options before the program. Use `--network`, `--bundle` and `--secon
 Only host mode imports the host's IPv4 DNS servers and CA bundle when available. Selecting it does not request a firewall exception. For offline or loopback TLS, share the required CA file and keep certificate verification enabled.
 
 <details>
-<summary>Runtime limits and experimental Wayland access</summary>
+<summary>Runtime behavior and experimental Wayland access</summary>
 
-- The default time limit is 120 seconds. Set it with `--seconds` (1–3,600). Time spent waiting for an output pipe to drain counts toward this limit. Timeouts return 124.
-- Combined output is limited to 16 MiB. Treat redirected output as untrusted.
-- Standard input is `/dev/null`. The CLI has a private home and temporary storage. Its 1 GiB address-space limit applies to each process. For a limit across the whole job, use a [cgroup v2 memory limit](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files) and verify it on the host.
+- The sandbox has no built-in timeout. It inherits the caller's resource limits except for the [core dump limit](SECURITY.md#resource-usage-and-availability). Use host controls for job-wide quotas or a deadline.
+- Standard input is `/dev/null`. The sandbox has a private home and temporary storage with system default `tmpfs` sizes.
+- The launcher escapes terminal control characters and forwards redirected output as raw bytes without a size cap. Treat it as untrusted. If a pipe stops draining, output can block until the reader resumes, closes the pipe or you interrupt the launcher.
 - `--wayland` exposes procfs and a Wayland peer that can pass file descriptors. For untrusted documents, prefer running without display access. Keep browser sandboxing enabled.
 - `--bundle` exposes a live, read-only vendor directory under `/opt`.
 
@@ -100,11 +100,11 @@ TCP is the default. Use `--proto udp` for UDP. Grants last 10–7,200 seconds an
 
 Keep secrets out of arguments. A preview can reject oversized requests early. The network checks the final 3,000-byte limit after adding the job details.
 
-For a sandboxed job, specify the grant duration before `--` and the sandbox time limit after `jail --network host`. They default to 600 and 120 seconds respectively.
+For a sandboxed job, specify the grant duration before `--`. The following preview requests 30 seconds of network access. The network service may stop the job after the grant expires.
 
 ```sh
 ./jail -a 10.0.0.20:8080 --preview --seconds 30 \
-  -- jail --network host --seconds 20 curl http://10.0.0.20:8080/
+  -- jail --network host curl http://10.0.0.20:8080/
 ```
 
 The client checks launcher option syntax and requires a program before asking for approval. It leaves the program's arguments unchanged. Only the launcher checks file paths, file contents and the runtime environment.
@@ -118,6 +118,8 @@ The client checks launcher option syntax and requires a program before asking fo
 **A [network grant](ARCHITECTURE.md#how-a-grant-works) leaves file access unchanged.** Existing firewall permissions still apply. The program can send anything it can read to an allowed destination.
 
 ### Migrating older installations
+
+Remove `--seconds` from sandbox options in existing scripts. Keep it before `--` in `jail -a` requests to set the grant duration. Arguments after the sandboxed program name still go to that program.
 
 Replace `sandbox PROGRAM` with `jail PROGRAM` and `allow-network --ip IP --port PORT` with `jail -a IP:PORT`. Use `jail check` to verify network protection only. The old launcher’s `--check` probe now runs only in the test suite.
 

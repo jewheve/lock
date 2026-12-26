@@ -18,6 +18,6 @@ In private, include the commit, distribution, kernel, relevant tool versions, ex
 
 `jail` does not guarantee host availability or limit traffic volume to permitted destinations. If you need resource quotas or traffic shaping, use external system controls.
 
-The [planned launcher changes](ROADMAP.md#simplify-sandbox-limits) keep protections that serve a security purpose beyond preventing resource exhaustion.
+The sandbox launcher preserves inherited resource limits except for `RLIMIT_CORE`, which it sets to zero to reduce exposure of process memory. Linux [ignores this limit for core dumps piped to a handler](https://man7.org/linux/man-pages/man5/core.5.html). Check the host's crash reporting policy for sensitive workloads.
 
 See the [release checks](network/ACCEPTANCE.md), [lab evidence](network/VALIDATION.md) and [offline recovery procedure](network/README.md#8-troubleshooting-recovery-and-removal) before evaluating a build.

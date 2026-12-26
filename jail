@@ -23,7 +23,6 @@ import socket
 import stat
 import subprocess
 import sys
-import time
 import unicodedata
 
 BWRAP = '/usr/bin/bwrap'
@@ -50,8 +49,9 @@ Network commands (select one as the first argument)
 
 Host mode shares the host's IPv4 network, including loopback.
 Requires non-setuid bwrap and libseccomp. No display access by default.
-No host stdin. Redirected output is raw. --wayland exposes the Wayland socket
-and more kernel interfaces and requires Landlock ABI 6 or newer.
+No sandbox timeout or output cap. Host stdin is disconnected. Redirected output
+is raw. --wayland exposes the Wayland socket and more kernel interfaces.
+It requires Landlock ABI 6 or newer.
 Never retry an incompatible browser with its internal sandbox disabled."""
 # Check the actual execution environment before passing control to the app.
 # Never rely on assert (it is removable with python -O).
@@ -311,15 +311,13 @@ def input_layout(files, program=None, bundle=None):
         layout.append((path,dest,False))
     return layout
 
-def snapshot(path, *, executable=False, remaining=32*MB):
-    pin=pinned(path)
+def snapshot(path, fd, *, executable=False):
+    pin = pinned(path)
     try:
-        st=os.fstat(pin)
-        check(stat.S_ISREG(st.st_mode) and st.st_size<=16*MB,
-              'only regular files up to 16 MiB are accepted')
-        check(st.st_size<=remaining,'aggregate input exceeds 32 MiB')
+        st = os.fstat(pin)
+        check(stat.S_ISREG(st.st_mode), 'only regular files are accepted')
         # Do not import dynamic kernel files even if they look regular.
-        buf=(c.c_long*64)()
+        buf = (c.c_long*64)()
         check(c.CDLL(None).fstatfs(pin,c.byref(buf))==0 and
               buf[0] not in (0x9fa0,0x62656572,0x63677270,0x27e0eb,0x64626720,0x74726163),
               'unsupported pseudo-filesystem')
@@ -329,12 +327,18 @@ def snapshot(path, *, executable=False, remaining=32*MB):
                   os.access('/proc/self/fd/'+str(pin),os.X_OK),
                   'executable input must be executable, non-setid, on an executable filesystem')
         # Reopen only our own pinned object, never the user-controlled path.
-        with open('/proc/self/fd/'+str(pin),'rb',buffering=0) as f:
-            check(stamp(os.fstat(f.fileno()))==stamp(st),'input changed before read')
-            data=f.read(st.st_size+1)
-            check(len(data)==st.st_size and stamp(os.fstat(f.fileno()))==stamp(st),
+        with open(f'/proc/self/fd/{pin}', 'rb', buffering=0) as f:
+            check(stamp(os.fstat(f.fileno())) == stamp(st), 'input changed before read')
+            # Bound the copy by the observed length even if the source grows.
+            remaining = st.st_size
+            while remaining:
+                chunk = f.read(min(remaining, MB))
+                check(chunk, 'unstable or incomplete input')
+                check(os.write(fd, chunk) == len(chunk), 'short memfd write')
+                remaining -= len(chunk)
+            check(not f.read(1) and stamp(os.fstat(f.fileno())) == stamp(st),
                   'unstable or incomplete input')
-            return data
+        seal(fd)
     finally:
         os.close(pin)
 
@@ -424,28 +428,30 @@ def construct(command, files, gui, bundle, exec_file, fds, network):
         a.extend(['--symlink','/proc/self/fd','/dev/fd'])
         for fd,name in enumerate(('stdin','stdout','stderr')):
             a.extend(['--symlink','/proc/self/fd/'+str(fd),'/dev/'+name])
-    a.extend(['--size',str(16*MB),'--tmpfs','/dev/shm',
-              '--size',str(64*MB),'--tmpfs','/tmp',
-              '--size',str(64*MB),'--tmpfs','/home',
+    a.extend(['--tmpfs','/dev/shm','--tmpfs','/tmp','--tmpfs','/home',
               '--perms','0700','--dir','/home/box',
-              '--size',str(8*MB),'--tmpfs','/run',
+              '--tmpfs','/run',
               '--perms','0700','--dir','/run/user',
               '--dir','/in','--dir','/etc','--dir','/var',
               '--symlink','../tmp','/var/tmp','--chdir','/home/box'])
-    def blob(dst, data, mode='0444'):
+
+    def data_fd(dst, mode):
         fd = new_memfd('jail-data')
         fds.append(fd)
-        check(os.write(fd,data)==len(data),'short memfd write')
+        a.extend(['--perms', mode, '--ro-bind-data', str(fd), dst])
+        return fd
+
+    def blob(dst, data):
+        fd = data_fd(dst, '0444')
+        check(os.write(fd, data) == len(data), 'short memfd write')
         seal(fd)
-        a.extend(['--perms',mode,'--ro-bind-data',str(fd),dst])
+
     blob('/etc/passwd',f'box:x:{uid}:{gid}:box:/home/box:/bin/sh\n'.encode())
     blob('/etc/group',f'box:x:{gid}:\n'.encode())
     blob('/etc/hosts',b'127.0.0.1 localhost box\n')
-    remaining = 32*MB
-    for path,dest,executable in inputs:
-        data = snapshot(path,executable=executable,remaining=remaining)
-        remaining -= len(data)
-        blob(dest,data,'0500' if executable else '0400')
+    for path, dest, executable in inputs:
+        fd = data_fd(dest, '0500' if executable else '0400')
+        snapshot(path, fd, executable=executable)
         if executable:
             command = [dest,*command[1:]]
     # A system trust bundle may include locally installed roots. Only host
@@ -490,30 +496,16 @@ def construct(command, files, gui, bundle, exec_file, fds, network):
     a.extend(['--remount-ro','/','--seccomp',str(fds[-1]),'--',*command])
     return a,fds
 
-def limit(what, value):
-    # Preserve tighter limits from the caller, including a low soft limit
-    # paired with a higher (or unlimited) hard ceiling.
-    soft,hard = resource.getrlimit(what)
-    v = min(n for n in (value,soft,hard) if n != resource.RLIM_INFINITY)
-    resource.setrlimit(what,(v,v))
-
-def prepare_child(gui=False):
-    # The launcher is single-threaded and passes only explicitly listed fds.
+def prepare_child():
+    # Inherit the caller's resource limits except for core dumps.
     os.umask(0o077)
     check(c.CDLL(None).prctl(38,1,0,0,0)==0,'no_new_privs')
-    limit(resource.RLIMIT_CORE,0)
-    limit(resource.RLIMIT_FSIZE,64*MB)
-    limit(resource.RLIMIT_NOFILE,2048 if gui else 256)
-    limit(resource.RLIMIT_CPU,120)
-    if not gui:
-        limit(resource.RLIMIT_AS,1024*MB)
-    limit(resource.RLIMIT_MEMLOCK,0)
-    limit(resource.RLIMIT_NPROC,1024 if gui else 512)  # per real UID; not a cgroup
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 def error(msg):
     print('jail:',ascii(msg),file=sys.stderr)
 
-def display(fd,data,deadline,decoder=None,final=False):
+def display(fd, data, decoder=None, final=False):
     # Never forward an untrusted terminal control sequence to a real TTY.
     # A pipe or redirected file intentionally preserves the original bytes.
     if decoder is not None:
@@ -527,78 +519,50 @@ def display(fd,data,deadline,decoder=None,final=False):
             written = os.write(fd, pending)
         except BlockingIOError:
             # The caller may share this nonblocking pipe with other processes.
-            # Wait for space without changing its flags or extending the job.
+            # Wait for space without changing its flags.
             with selectors.PollSelector() as output:
                 output.register(fd, selectors.EVENT_WRITE)
-                left = deadline - time.monotonic()
-                if left <= 0 or not output.select(left):
-                    raise TimeoutError
+                output.select()
             continue
         check(written > 0, 'output write made no progress')
         pending = pending[written:]
 
-def supervise(p,deadline):
+def supervise(p):
     decoders = {fd: codecs.getincrementaldecoder('utf-8')('backslashreplace')
-                for fd in (1,2) if os.isatty(fd)}
-    with selectors.DefaultSelector() as s:
-        for stream,fd in ((p.stdout,1),(p.stderr,2)):
-            s.register(stream,selectors.EVENT_READ,fd)
-        remaining = 16 * MB
-        while s.get_map():
-            wait = deadline-time.monotonic()
-            if wait<=0:
-                raise TimeoutError
-            for key,_ in s.select(wait):
-                chunk = os.read(key.fd,32768)
-                remaining -= len(chunk)
-                if remaining < 0:
-                    error('output limit reached')
-                    return 125
-                display(key.data, chunk, deadline, decoders.get(key.data), final=not chunk)
+                for fd in (1, 2) if os.isatty(fd)}
+    with selectors.DefaultSelector() as streams:
+        streams.register(p.stdout, selectors.EVENT_READ, 1)
+        streams.register(p.stderr, selectors.EVENT_READ, 2)
+        while streams.get_map():
+            for key, _ in streams.select():
+                chunk = os.read(key.fd, 32768)
+                display(key.data, chunk, decoders.get(key.data), final=not chunk)
                 if not chunk:
-                    s.unregister(key.fd)
-        rc = p.wait(timeout=max(0,deadline-time.monotonic()))
-        return rc if rc>=0 else 128-rc
+                    streams.unregister(key.fd)
+    rc = p.wait()
+    return rc if rc >= 0 else 128 - rc
 
-def timeout_signal(signum,frame):
-    raise TimeoutError
 
-def run(command,files,secs,gui=False,bundle=None,exec_file=False,network='offline'):
+def run(command, files, gui=False, bundle=None, exec_file=False, network='offline'):
     # An ignored SIGCHLD can make waitpid lose the application's exit status.
-    signal.signal(signal.SIGCHLD,signal.SIG_DFL)
-    argv,fds = build(command,files,gui,bundle,exec_file,network)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    argv, fds = build(command, files, gui, bundle, exec_file, network)
     try:
-        p = subprocess.Popen(argv,env={'PATH':'/usr/bin:/usr/sbin','LANG':'C'},
-                 cwd='/',pass_fds=fds,stdin=subprocess.DEVNULL,
-                 stdout=subprocess.PIPE,stderr=subprocess.PIPE,preexec_fn=lambda:prepare_child(gui))
+        p = subprocess.Popen(argv, env={'PATH': '/usr/bin:/usr/sbin', 'LANG': 'C'},
+                             cwd='/', pass_fds=fds, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             preexec_fn=prepare_child)
     finally:
         for fd in fds:
             os.close(fd)
     try:
-        signal.signal(signal.SIGALRM,timeout_signal)
-        # The caller's signal mask survives exec. A selector deadline alone
-        # cannot interrupt a blocking write to a stalled output consumer.
-        signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGALRM})
-        signal.alarm(secs)
-        return supervise(p,time.monotonic()+secs)
-    except (TimeoutError,subprocess.TimeoutExpired):
-        pass
+        return supervise(p)
     finally:
-        signal.alarm(0)
         if p.poll() is None:
             p.kill()
-        p.wait()
+            p.wait()
         p.stdout.close()
         p.stderr.close()
-    # Reap first. Even the diagnostic pipe may be full after a timeout.
-    try:
-        signal.setitimer(signal.ITIMER_REAL,0.2)
-        os.write(2,b'jail: wall time limit reached\n')
-    except OSError:
-        pass
-    finally:
-        signal.setitimer(signal.ITIMER_REAL,0)
-    return 124
 
 
 class Once(argparse.Action):
@@ -625,8 +589,6 @@ def launch_options(argv, *, preflight=False):
     parser.add_argument('--exec-file', action='store_true', default=False,
                         help='execute an explicit local snapshot in /in')
     parser.add_argument('--bundle', action=Once, help='read-only vendor directory under /opt')
-    parser.add_argument('--seconds', type=int, action=Once,
-                        help='wall time limit in seconds, 1 to 3600 (default 120)')
     parser.add_argument('cmd', nargs=argparse.REMAINDER, default=[], metavar='PROGRAM')
     if preflight and argv[:2] != ['--network', 'host'] and argv[:1] != ['--network=host']:
         parser.error('use jail --network host before launcher options to request a grant')
@@ -640,9 +602,6 @@ def launch_options(argv, *, preflight=False):
         parser.exit(2)
     if not o.cmd[0]:
         parser.error('expected a nonempty program name')
-    o.seconds = getattr(o, 'seconds', 120)
-    if not 1 <= o.seconds <= 3600:
-        parser.error('time must be 1..3600 seconds')
     if preflight and len(o.file) > 8:
         parser.error('maximum 8 input files')
     return o
@@ -668,7 +627,8 @@ def request(argv):
     parser.add_argument('--ip', '-l', '--local', required=True, action=Once, type=ipaddress.IPv4Address)
     parser.add_argument('--port', required=True, type=int, action=Once)
     parser.add_argument('--proto', '--protocol', choices=('tcp', 'udp'), action=Once, help='default tcp')
-    parser.add_argument('--seconds', '--ttl', type=int, action=Once, help='10 to 7200 (default 600)')
+    parser.add_argument('--seconds', '--ttl', type=int, action=Once,
+                        help='grant duration in seconds, 10 to 7200 (default 600)')
     parser.add_argument('--only', action='store_true', help=argparse.SUPPRESS)  # always one endpoint
     parser.add_argument('command', nargs=argparse.REMAINDER, default=[], metavar='PROGRAM')
     a = parser.parse_args(argv)
@@ -788,7 +748,7 @@ def main(argv):
     check(os.getuid() != 0, 'run as ordinary user')
     for fd in (0, 1, 2):
         os.fstat(fd)
-    return run(o.cmd, o.file, o.seconds, o.wayland, getattr(o, 'bundle', None),
+    return run(o.cmd, o.file, o.wayland, getattr(o, 'bundle', None),
                o.exec_file, getattr(o, 'network', 'offline'))
 
 
