@@ -14,10 +14,9 @@ In private, include the commit, distribution, kernel, relevant tool versions, ex
 - [Network protection](network/README.md#security-boundary) applies packet policy in the host network namespace. Table ownership depends on a trusted boot, verifier, system manager, cgroups and owner socket. The network service cannot protect a compromised host by itself.
 - A signed job authorizes the initial executable, arguments, directory and network exception. Programs can read other files and load code according to their ordinary permissions unless confined separately.
 
-## Denial of service
+## Resource usage and availability
 
-- **Host resources.** Even with the [current sandbox limits](README.md#choose-a-network-mode), a program and its children can consume enough memory or CPU time to make the host unresponsive. Use external resource controls if you need a quota for the whole job.
-- **Network traffic.** A signed grant limits the destination, port, protocol and duration of an exception. It sets no bandwidth or request rate limit. A program can flood a service it can reach or participate in a distributed denial-of-service attack. Apply separate traffic controls if you need rate limits.
+`jail` does not guarantee host availability or limit traffic volume to permitted destinations. If you need resource quotas or traffic shaping, use external system controls.
 
 The [planned launcher changes](ROADMAP.md#simplify-sandbox-limits) keep protections that serve a security purpose beyond preventing resource exhaustion.
 

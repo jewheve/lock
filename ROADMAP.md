@@ -6,7 +6,7 @@ Support for graphical applications in `jail` will remain **Wayland only**. X11 s
 
 ## Simplify sandbox limits
 
-We plan to change the [launcher](jail) to leave resource management to the host. Keep any safeguard that also protects confidentiality, integrity or isolation, even if the benefit is small. [Denial-of-service prevention](SECURITY.md#denial-of-service) is outside the project's scope.
+We plan to change the [launcher](jail) to leave resource management to the host. Keep any safeguard that also protects confidentiality, integrity or isolation, even if the benefit is small. See [resource usage and availability](SECURITY.md#resource-usage-and-availability) for the scope of these protections.
 
 - Stop setting `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`, `RLIMIT_NOFILE`, `RLIMIT_FSIZE` and `RLIMIT_MEMLOCK`. Preserve inherited limits and keep `RLIMIT_CORE` at zero to reduce exposure of process memory.
 - Remove the combined output byte cap and custom `tmpfs` sizes. Keep terminal escape filtering and private temporary filesystems.
