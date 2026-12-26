@@ -2,6 +2,8 @@
 
 **`jail` controls which files and network destinations a Linux program can access.** By default it runs the program and its children in an offline sandbox. You can share a read-only copy of a document or request temporary IPv4 access for one job.
 
+**[Denial of service](SECURITY.md#denial-of-service) is outside the scope of `jail`.** A sandboxed program can still exhaust resources and freeze the host. A program with network access can flood a permitted destination or participate in a distributed denial-of-service (DDoS) attack.
+
 > I’ll rename the [jewheve/lock](https://github.com/jewheve/lock) repository to `jail` and move it once I finish development and consider it ready for production.
 
 | Command | What it does |

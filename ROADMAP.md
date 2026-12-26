@@ -4,6 +4,17 @@ The features below are proposals. The [sandbox guide](README.md#try-the-sandbox)
 
 Support for graphical applications in `jail` will remain **Wayland only**. X11 support is outside the scope of `jail`.
 
+## Simplify sandbox limits
+
+We plan to change the [launcher](jail) to leave resource management to the host. Keep any safeguard that also protects confidentiality, integrity or isolation, even if the benefit is small. [Denial-of-service prevention](SECURITY.md#denial-of-service) is outside the project's scope.
+
+- Stop setting `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`, `RLIMIT_NOFILE`, `RLIMIT_FSIZE` and `RLIMIT_MEMLOCK`. Preserve inherited limits and keep `RLIMIT_CORE` at zero to reduce exposure of process memory.
+- Remove the combined output byte cap and custom `tmpfs` sizes. Keep terminal escape filtering and private temporary filesystems.
+- Review input size caps separately. Remove caps that only limit resource use while preserving source checks, complete copies and sealed snapshots.
+- Make the sandbox timeout opt-in through `--seconds`. Keep signed network grants time-limited and preserve kernel-enforced expiry.
+
+**Acceptance tests** should verify that inherited limits remain intact, terminal output stays safe, snapshots remain read-only and an explicit timeout still stops the job. Verify that a grant expires even when the sandbox has no deadline.
+
 ## Optional systemd confinement for jail
 
 Assume the caller trusts `jail` at startup. After the application starts, assume it can take control of the launcher and any supervisor inside the job. The host must still enforce the job's limits on files, processes, network access and lifetime. The [trusted kernel and administrator](ARCHITECTURE.md#sandbox-threat-model) and the system service manager remain outside this boundary.
@@ -13,9 +24,9 @@ Preserve the [current command split](ARCHITECTURE.md#one-command-with-separate-p
 ### Start with an offline job
 
 1. **Request one launch.** Use a separate [systemd socket](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html). Keep [`jail-network.socket`](network/systemd/jail-network.socket) dedicated to Netfilter ownership. Authenticate the caller using kernel credentials and authorize a fixed, single-use request. Use a fixed, administrator-installed service definition. Prefer distribution-provided components for privileged work. Reject caller-supplied privileged commands, unit properties, host mount paths and arbitrary descriptors.
-2. **Confine the launcher first.** Have the system manager start the installed `jail` under the caller's nonzero UID and GID in a fresh, non-delegated cgroup. Apply the host policy before the launcher handles application inputs. Drop host capabilities, prevent privilege gains, expose only approved files, isolate the network and restrict access to other processes and session sockets. Set independent resource limits and a deadline.
-3. **End privileged setup.** Close the request channel after handoff. Keep the listening socket, manager interfaces and privileged descriptors out of the job. Any per-request privileged helper must exit before application code runs. The system manager must enforce the deadline and terminate all remaining processes independently of `jail`.
-4. **Tighten inside the job.** Let unprivileged `jail` prepare the Bubblewrap sandbox and run its existing confinement checks. Replace the final setup process with the program where possible. Retain supervision for output limits, timeout and child cleanup. Neither process may relax the host policy. Stop the whole job on failure or expiry.
+2. **Confine the launcher first.** Have the system manager start the installed `jail` under the caller's nonzero UID and GID in a fresh, non-delegated cgroup. Apply the host policy before the launcher handles application inputs. Drop host capabilities, prevent privilege gains, expose only approved files, isolate the network and restrict access to other processes and session sockets. Pass any requested sandbox deadline to the system manager.
+3. **End privileged setup.** Close the request channel after handoff. Keep the listening socket, manager interfaces and privileged descriptors out of the job. Any per-request privileged helper must exit before application code runs. The system manager must enforce any requested deadline and terminate all remaining processes independently of `jail`.
+4. **Tighten inside the job.** Let unprivileged `jail` prepare the Bubblewrap sandbox and run its existing confinement checks. Replace the final setup process with the program where possible. Retain supervision for terminal filtering, optional timeouts and child cleanup. Neither process may relax the host policy. Stop the whole job on failure or expiry.
 
 ### Add features separately
 
@@ -66,7 +77,7 @@ Choose the exact differences using reproducible application failures. Document w
 ### Changing profiles
 
 1. Let the user end the entire job, including child processes. Confirm it has stopped before retrying.
-2. Show the additional permissions and any changes to resource limits. A crash or an error message from the application must never trigger an automatic retry.
+2. Show the additional permissions and which protections would change. A crash or an error message from the application must never trigger an automatic retry.
 3. Require an explicit choice to retry with weaker isolation. Run the application in a fresh sandbox. A later launch without a selection returns to Strict.
 
 Keep [network mode](ARCHITECTURE.md#loopback-policy), Wayland access, file selection, persistence and [device access](#hardware-acceleration) independent of the isolation level. In every profile, keep networking offline by default, hide the caller's home directory, refuse root and check confinement before starting the application. A new job that needs a [signed network grant](ARCHITECTURE.md#how-a-grant-works) must obtain its own approval.
