@@ -8,7 +8,7 @@ Support for graphical applications in `jail` will remain **Wayland only**. X11 s
 
 The [launcher](jail) leaves resource management to the host. Keep safeguards that protect confidentiality, integrity or isolation even when the benefit is small. See [resource usage and availability](SECURITY.md#resource-usage-and-availability).
 
-The [regression suite](.github/workflows/regression.yml) checks long-running jobs, cancellation with stalled output, inherited limits and large snapshots. Extend cancellation checks to verify that all descendants exit across supported host configurations. Track signed grant expiry separately in the [disconnected guest](.github/workflows/network-test-2.yml).
+The [regression suite](.github/workflows/regression.yml) checks long-running jobs, inherited limits and large snapshots. During cancellation with stalled output, it checks that Bubblewrap, the program and its child all exit. Track signed grant expiry separately in the [disconnected guest](.github/workflows/network-test-2.yml).
 
 ## Optional systemd confinement for jail
 

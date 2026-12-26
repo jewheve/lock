@@ -73,5 +73,7 @@ jobs:
         if: matrix.runner == 'ubuntu-26.04' && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main')
         timeout-minutes: 3
         run: |
+          SECONDS=0
           timeout --kill-after=5s 150s ./jail /usr/bin/sleep 122
-          echo 'Offline job completed after 122 seconds.' >> "$GITHUB_STEP_SUMMARY"
+          (( SECONDS > 120 ))
+          echo "Offline job completed after $SECONDS seconds." >> "$GITHUB_STEP_SUMMARY"

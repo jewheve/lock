@@ -603,22 +603,45 @@ for fd in range(3, 256):
             self.assertEqual(output.read(), b'end')
 
     def test_interrupt_with_stalled_output(self):
-        # The producer keeps the pipe busy. Signal only the launcher, leaving
-        # the reader open, and observe Bubblewrap's exit via a stable pidfd.
-        args = [JAIL, 'python3', '-IS', '-c', 'import os\nwhile True: os.write(1, bytes(65536))']
+        # Only the forked producer writes. The first byte means both processes
+        # are running and the pipe will stay busy until the launcher stops.
+        workload = """
+import os, time
+if os.fork():
+    time.sleep(60)
+else:
+    while True:
+        os.write(1, bytes(65536))
+"""
+        args = [JAIL, 'python3', '-IS', '-c', workload]
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               pipesize=4096) as proc:
             try:
                 self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                 self.assertEqual(os.read(proc.stdout.fileno(), 1), b'\0')
-                child, = subprocess.check_output(
-                    ['ps', '-o', 'pid=', '--ppid', str(proc.pid)], timeout=3).split()
-                pidfd = os.pidfd_open(int(child))
-                self.addCleanup(os.close, pidfd)
-                self.assertFalse(select.select([pidfd], [], [], 0)[0])
+                # Snapshot the tree before signalling. An orphan would no
+                # longer appear under the launcher after cancellation.
+                rows = subprocess.check_output(
+                    ['ps', '-u', str(os.getuid()), '-o', 'pid=,ppid=,comm='], timeout=3)
+                children = {}
+                for row in rows.splitlines():
+                    pid, parent, name = row.split(None, 2)
+                    children.setdefault(int(parent), []).append((int(pid), name))
+                pending = children.pop(proc.pid, [])
+                watched = {}
+                while pending:
+                    pid, name = pending.pop()
+                    fd = os.pidfd_open(pid)
+                    self.addCleanup(os.close, fd)
+                    watched[fd] = name
+                    pending.extend(children.pop(pid, []))
+                self.assertIn(b'bwrap', watched.values())
+                self.assertEqual(sum(name.startswith(b'python3') for name in watched.values()), 2)
+                self.assertFalse(select.select(list(watched), [], [], 0)[0])
                 proc.send_signal(signal.SIGINT)
                 self.assertEqual(proc.wait(timeout=5), 130)
-                self.assertTrue(select.select([pidfd], [], [], 2)[0])
+                for fd, name in watched.items():
+                    self.assertTrue(select.select([fd], [], [], 2)[0], name)
             finally:
                 if proc.poll() is None:
                     proc.kill()
