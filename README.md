@@ -127,7 +127,7 @@ Replace `sandbox PROGRAM` with `jail PROGRAM` and `allow-network --ip IP --port 
 
 ## Verification
 
-As an ordinary user, run these checks before activating the network service. The full suite needs Bubblewrap, IPv4 loopback and the [network build dependencies](network/README.md#requirements).
+As an ordinary user, run these checks before activating the network service. The full suite needs Bubblewrap, `ps` from procps, IPv4 loopback and the [network build dependencies](network/README.md#requirements).
 
 ```sh
 /usr/bin/python3 -IBS -m unittest discover -s tests -v
@@ -139,6 +139,12 @@ Without Bubblewrap, you can still run the file and resolver checks.
 ```sh
 /usr/bin/python3 -IBS -m unittest discover -s tests -p test_jail.py -k SnapshotTests
 ```
+
+### GitHub Actions
+
+[Regression tests](.github/workflows/regression.yml) run on non-documentation pushes and pull requests targeting `main` or `experimental/network`. The offline job checks the manifest, kernel headers, workflows and policy tests. The sandbox jobs run on native x86-64 and Arm64 Linux. Job summaries count discovered, run and skipped tests. The x86-64 job also runs a 122-second sandbox check on pushes to `main` and manual runs.
+
+[Network Test 2](.github/workflows/network-test-2.yml) runs on relevant branch pushes and can be started manually on `main`. The [disconnected guest](network/README.md#1-test-before-installation) starts only after the isolated labs pass. Pull requests never trigger these privileged labs. Review the recorded packet counts and skips before drawing conclusions about coverage.
 
 ### What if a process gains root?
 

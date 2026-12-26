@@ -8,7 +8,7 @@ Support for graphical applications in `jail` will remain **Wayland only**. X11 s
 
 The [launcher](jail) leaves resource management to the host. Keep safeguards that protect confidentiality, integrity or isolation even when the benefit is small. See [resource usage and availability](SECURITY.md#resource-usage-and-availability).
 
-**Pending verification** includes running an offline job past 120 seconds, interrupting a job with a stalled output reader and checking that no children survive. Confirm that inherited limits remain intact except for core dumps, large snapshots stay read-only and signed grants still expire on time.
+The [regression suite](.github/workflows/regression.yml) checks long-running jobs, cancellation with stalled output, inherited limits and large snapshots. Extend cancellation checks to verify that all descendants exit across supported host configurations. Track signed grant expiry separately in the [disconnected guest](.github/workflows/network-test-2.yml).
 
 ## Optional systemd confinement for jail
 

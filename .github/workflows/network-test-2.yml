@@ -1,11 +1,13 @@
 name: Network Test 2
-# Run privileged labs only on branch pushes that change the network service or its tests.
+# Keep privileged labs off pull requests. Manual runs are limited to main.
 on:
+  workflow_dispatch:
   push:
     branches: ['**']
     paths:
       - 'network/**'
       - 'tests/test_2.py'
+      - 'tests/test_goal2.py'
       - 'jail'
       - '!network/*.md'
       - '!network/SHA256SUMS'
@@ -15,11 +17,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: network-test-2-${{ github.ref }}
+  group: network-test-2-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   isolated-labs:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     defaults:
@@ -43,6 +46,7 @@ jobs:
           /usr/sbin/nft --version
       - name: Offline tests and staged units
         run: |
+          bash -n tests/boot_lab.sh
           make test
           stage=$(mktemp -d)
           make DESTDIR="$stage" install
@@ -58,15 +62,28 @@ jobs:
             /usr/bin/python3 -IBS "$PWD/../tests/test_2.py" --traffic
 
   guest:
+    needs: isolated-labs
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Boot the installed network service with systemd-networkd in a disconnected VM
-        working-directory: network
+      - name: Install disposable VM dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mmdebstrap debian-archive-keyring qemu-system-x86 e2fsprogs
-          /usr/bin/python3 -IBS ../tests/test_2.py --boot
+      - name: Verify signed jobs and recovery across four disconnected boots
+        working-directory: network
+        shell: bash
+        run: |
+          /usr/bin/python3 -IBS ../tests/test_2.py --boot | tee "$RUNNER_TEMP/guest.log"
+          # Publish only validated counter lines. Keep raw console output out of summaries.
+          {
+            echo '### Disconnected Debian guest'
+            echo
+            echo 'Four boots completed, including missing policy and signed disablement.'
+            echo
+            grep -Eo '^PASS (matrix|expiry|signed|signed-tcp) pcap matched [0-9]+ (TCP|UDP) markers, zero kernel drops' \
+              "$RUNNER_TEMP/guest.log" | sed 's/^PASS /- /'
+          } >> "$GITHUB_STEP_SUMMARY"

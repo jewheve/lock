@@ -1,6 +1,7 @@
 name: Regression tests
 
 on:
+  workflow_dispatch:
   push:
     branches: ['**']
     paths-ignore: ['**/*.md']
@@ -10,6 +11,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: regression-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   offline:
     runs-on: ubuntu-26.04
@@ -18,28 +27,51 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Verify the network files and test policy changes
+      - name: Verify reviewed files and kernel header constants
+        working-directory: network
         run: |
-          (cd network && sha256sum --check SHA256SUMS)
-          make -C network test
-      - name: Check jail commands and network handoff
-        run: /usr/bin/python3 -IBS -m unittest discover -s tests -p test_network.py -v
-      - name: Check file inputs independently of Bubblewrap
-        run: /usr/bin/python3 -IBS -m unittest discover -s tests -p test_jail.py -k SnapshotTests -v
+          sha256sum --check SHA256SUMS
+          make check-uapi
+      - name: Check policy, signatures, deployment and packet evidence
+        run: /usr/bin/python3 -IBS .github/scripts/run_tests.py network/tests
+      - name: Check the CLI, snapshots and network handoff without Bubblewrap
+        run: >-
+          /usr/bin/python3 -IBS .github/scripts/run_tests.py tests
+          test_network test_jail.SnapshotTests test_2 test_goal2
+      - name: Lint workflows and the guest builder
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tgz"
+          curl -fsSL --retry 3 --max-time 30 -o "$archive" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+          shellcheck network/tests/boot_lab.sh
 
   jail:
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install jail dependencies
+      - name: Install sandbox dependencies and record the environment
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap libseccomp2
+          uname -srmo
+          /usr/bin/python3 --version
           /usr/bin/bwrap --version
-      - name: Run unprivileged jail and loopback tests
+          dpkg-query -W libseccomp2
+      - name: Discover all launcher, loopback and grant tests
+        run: /usr/bin/python3 -IBS .github/scripts/run_tests.py tests
+      - name: Confirm an offline job can outlive the former 120-second timeout
+        if: matrix.runner == 'ubuntu-26.04' && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main')
+        timeout-minutes: 3
         run: |
-          /usr/bin/python3 -IBS -m unittest discover -s tests -p test_jail.py -k JailTests -v
-          /usr/bin/python3 -IBS tests/test_1.py -v
+          timeout --kill-after=5s 150s ./jail /usr/bin/sleep 122
+          echo 'Offline job completed after 122 seconds.' >> "$GITHUB_STEP_SUMMARY"
